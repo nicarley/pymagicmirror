@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "magic-mirror-display"
-version = "26.7.9"
+dynamic = ["version"]
 description = "A remotely managed ambient smart mirror display"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,11 +15,14 @@ dependencies = [
     "feedparser==6.0.12",
     "icalendar==6.3.1",
     "pytz==2025.2",
-    "certifi==2025.8.3",
+    "certifi==2026.10.19",
     "python-dateutil==2.9.0.post0",
     "psutil==7.2.2",
-    "yt-dlp==2026.3.3",
+    "yt-dlp[default]==2026.10.21",
 ]
 
 [tool.setuptools]
-py-modules = ["Main", "widget_manager", "web_server"]
+py-modules = ["Main", "widget_manager", "widget_layout", "web_server", "remote_audio", "app_version", "config_store", "calendar_service", "media_pipeline", "youtube_playback", "weather_radar"]
+
+[tool.setuptools.dynamic]
+version = {attr = "app_version.APP_VERSION"}

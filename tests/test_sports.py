@@ -123,14 +123,20 @@ class SportsFeedTests(unittest.TestCase):
                 self.assertNotIn("No games", subject.text)
 
     @patch("widget_manager.SESSION.get")
-    def test_empty_slate_and_missing_selected_teams_are_explained(self, get):
+    def test_ticker_omits_missing_teams_and_empty_slates_while_normal_view_explains_them(self, get):
         get.return_value = response([game("DUKE", "ARMY")])
         subject = widget([{"league": "NCAAMB", "teams": ["DUKE", "LOU"]}], style="Ticker")
         subject._update_text_worker(None)
         self.assertIn("DUKE 5", subject.text)
-        self.assertIn("No games for LOU", subject.text)
+        self.assertNotIn("LOU", subject.text)
+        self.assertNotIn("No games", subject.text)
         self.assertEqual(subject.last_error, "")
         get.return_value = response([])
+        subject._update_text_worker(None)
+        self.assertEqual(subject.text, "")
+        self.assertEqual(subject.last_good_text, "")
+        self.assertEqual(subject.last_error, "")
+        subject.config["widget_settings"]["sports_1"]["style"] = "Normal"
         subject._update_text_worker(None)
         self.assertIn("No games for DUKE, LOU", subject.text)
 

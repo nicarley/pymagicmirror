@@ -58,6 +58,7 @@ The application creates `config.json` the first time it saves its settings. A we
 - `dailyagenda`
 - `commute`
 - `weatherforecast`
+- `weatherradar` (animated NOAA radar)
 - `rss`
 - `sports`
 - `stock`
@@ -146,7 +147,8 @@ When a feed update fails, widgets retain their last successful content for the c
 
 - `stock` uses Financial Modeling Prep and expects `FMP_API_KEY` in the environment.
 - `package` uses AfterShip and needs an API key in widget settings.
-- `weatherforecast`, `sunrisesunset`, and `astronomy` rely on network lookups.
+- `weatherforecast`
+- `weatherradar` (animated NOAA radar), `sunrisesunset`, and `astronomy` rely on network lookups.
 - `sports` uses ESPN public scoreboard endpoints.
 - `history` uses the MuffinLabs history API.
 
@@ -169,7 +171,7 @@ Credentials and private calendar URLs are redacted from browser-visible state. N
 Open **Settings → Remote Audio** in the desktop app or web manager to let devices on the same local network play through the mirror computer's default audio output. Both receivers are off by default. Each has an on/off control, a name shown to senders, an executable path, and a status readout. Changes made in desktop settings preview immediately and are saved with the other settings.
 
 - **AirPlay:** Install [UxPlay](https://github.com/FDH2/UxPlay) on the mirror computer. Its Windows build needs its documented runtime dependencies. Set the path to `uxplay.exe`, or leave it blank if `uxplay` is on `PATH`. MagicMirror runs it with video output disabled and audio sent to the default output device.
-- **Google Cast (experimental):** Install [openchromecast](https://github.com/yukarikaname/openchromecast) and its `mpv` playback dependency. Set the path to `openchromecast.exe`, or leave it blank if it is on `PATH`. This emulator has verified audio casting from VLC for Android, but many stock Google apps require real Cast device credentials and will reject a PC receiver. Google's [official receiver SDKs](https://developers.google.com/cast/docs/overview) target Cast devices and Android TV.
+- **Google Cast (experimental):** Download [openchromecast](https://github.com/yukarikaname/openchromecast/releases). Its Windows ZIP includes the `mpv` playback dependency. Set the path to `openchromecast.exe`, or leave it blank if it is on `PATH`. This emulator has verified audio casting from VLC for Android, but many stock Google apps require real Cast device credentials and will reject a PC receiver. Google's [official receiver SDKs](https://developers.google.com/cast/docs/overview) target Cast devices and Android TV.
 
 The computer and sender must share a network that permits device discovery, and the computer firewall must allow the receiver program. These are separately installed programs; the MagicMirror build does not bundle them. If a receiver exits or cannot be found, its status appears in Remote Audio without stopping the mirror display.
 
@@ -236,3 +238,49 @@ Sports tickers skip selected teams with no games on the current slate. If none o
 Move several widgets together: in Edit layout, Ctrl+click the widgets you want, then drag any selected widget. The selection keeps its spacing and stays within the screen without overlapping other widgets. Arrow keys move the selection, and Undo or Escape can reverse a move. Click empty space to clear the selection. Arrange selection also offers Select visible widgets and Clear selection.
 
 The web manager supports the same grouped movement. On touch screens, use Content → Select multiple, tap the widgets, then choose Move selection and drag. Save to keep the new positions. Selections are temporary. For a saved group, give widgets the same Group name in Layout and visibility; dragging a member moves all unlocked group members on the current page. Individual resize handles still resize one widget.
+
+### Version 26.10.22.10
+
+Reduced the minimum gap between widgets from 12 to 6 display pixels, including automatic arrangement, dragging, grouped moves, resizing, and web controls. Overlap protection remains enabled.
+
+Remote Audio now includes official UxPlay source downloads, UxPlay Windows setup instructions, and openchromecast downloads in both desktop settings and the web manager. UxPlay requires its documented Windows build/setup steps; the openchromecast Windows ZIP includes mpv. Download and install the receiver on the mirror computer, then select its executable in Remote Audio.
+
+
+### Version 26.10.22.11
+
+In **Settings → General → Backup and restore**, **Create backup…** lets you choose a file name and location for your current settings. **Restore backup…** opens a file chooser and validates the selected JSON file before asking to restore it. The automatic backup list is still available. Restoring first preserves the current settings, including live edits, in an automatic backup.
+
+The web manager has the same controls under Display. Supported browsers on localhost or HTTPS offer a save-file chooser; other browsers use their normal download location or save prompt. Restore opens a file chooser on the device running the browser. Backups include widget layouts, calendar links, and credentials; they reference media files by path and do not copy media, profiles, or templates.
+
+
+### Version 26.10.22.12
+
+YouTube backgrounds use the updated playback library and its required JavaScript support. The Windows build bundles the runtime and solver scripts. Source users need Node.js 22 or newer (or a supported Deno runtime) available on PATH; Windows builds require Node.js 22 or newer to stage the bundled runtime. See the [yt-dlp setup guide](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
+
+Choose **YouTube** as the background mode, paste a video or live-stream URL, and wait for playback. Desktop URL entry waits until typing pauses; **Load / retry video** retries immediately, and the status reports loading, playing, or a useful error. The web manager starts playback when you save changes and has a **Check playback** button. Shared, mobile, Shorts, and live-video links are accepted. Public videos are supported; videos requiring sign-in cannot play through this background player. This fixes video playback; YouTube background audio remains unsupported by the existing OpenCV backend.
+
+
+### Version 26.10.22.13
+
+Finishing layout editing with **Done** or the **E** shortcut reloads all widgets using the edited settings and starts a fresh update, including widgets on other pages. Existing cached content stays visible while feeds refresh. Background video playback continues. Saving layout changes in the web manager already reloads the widgets.
+
+
+### Version 26.10.22.14
+
+Page changes stay connected to the settings dialog after saving. New widgets and built-in templates use the active page. Removing a page moves its widgets to default and pauses schedules that targeted it; an old widget editor can no longer restore a removed page or undo a group move. Page choices refresh after adding a page, and page names are created explicitly with Add Page instead of while typing into a selector. Discard restores the original pages and assignments.
+
+Scene schedules and widget visibility use the application's timezone. An overnight Friday rule continues into Saturday morning, and the end time is exclusive so adjacent scenes switch at the boundary. Equal start and end times mean all day. Missing pages are skipped instead of being recreated by the scheduler, and deleting the last schedule leaves an empty schedule.
+
+In the web manager, switching to a different page hides the old page image and explains that Save changes will switch the display. Widgets assigned to the active page appear in the draft layout immediately. Built-in templates add widgets to the active page; saved templates restore layouts across all pages, as explained in the desktop template section.
+
+### Version 26.10.22.15
+
+- Add **Weather Radar** from the Weather category to show the [NOAA CONUS radar GIF](https://radar.weather.gov/ridge/standard/CONUS_loop.gif) as a looping animation.
+- Radar refreshes every five minutes by default. Adjust refresh frequency and image width in widget settings, or move and resize it in Edit Layout.
+- Downloads run in the background. A failed refresh keeps the last successful animation visible with a saved-radar notice; finishing layout editing reloads playback safely.
+
+### Version 26.10.22.16
+
+- Fix removing widgets from desktop settings: the old editor no longer recreates deleted widgets when the list refreshes or settings are saved.
+- Keep the next widget selected after removal and clear the editor when the last widget is removed.
+- Ignore stale layout/status lookups and cancel active layout gestures when removing a widget, including through the web manager.

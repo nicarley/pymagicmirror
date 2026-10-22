@@ -10,6 +10,8 @@ from PySide6.QtGui import QFontDatabase
 
 import pytz
 from app_version import APP_VERSION, RELEASE_NOTES
+from remote_audio import RECEIVERS
+from widget_layout import WIDGET_GAP
 from widget_manager import WIDGET_CLASSES, preview_calendar
 
 
@@ -32,6 +34,11 @@ addField(cg,'Background mode',()=>buildSelect(meta.background_mode_options,confi
 if(config.background_mode==='Camera')addField(cg,'Camera index',()=>buildInput('number',config.camera_index,e=>{config.camera_index=parseInt(e.target.value,10)||0}));
 if(['Image','Video','YouTube'].includes(config.background_mode))addField(cg,'File path / URL',()=>buildInput('text',config.background_file,e=>{config.background_file=e.target.value}));
 addField(cg,'YouTube quality',()=>buildSelect(meta.youtube_quality_options,config.youtube_quality,e=>{config.youtube_quality=e.target.value}));
+if(config.background_mode==='YouTube'){
+  const note=document.createElement('p');note.className='helper-text';note.textContent='Paste a YouTube video or live-stream link, then save changes to start playback.';camera.appendChild(note);
+  const playback=document.createElement('p');playback.className='helper-text';playback.textContent=meta.background_status||'Waiting for a video link.';playback.setAttribute('role','status');camera.appendChild(playback);
+  const check=document.createElement('button');check.className='secondary';check.textContent='Check playback';check.onclick=()=>loadState();camera.appendChild(check);
+}
 addField(cg,'Background rotation',()=>buildSelect([{value:'0',label:'0 degrees'},{value:'1',label:'90 degrees'},{value:'2',label:'180 degrees'},{value:'3',label:'270 degrees'}],String(config.video_rotation??0),e=>{config.video_rotation=parseInt(e.target.value,10)||0}));
 addField(cg,'Background fit',()=>buildSelect([{value:'fill',label:'Fill frame'},{value:'fit',label:'Fit inside frame'}],config.background_fit_mode,e=>{config.background_fit_mode=e.target.value}));
 addField(cg,'Background blur',()=>buildInput('number',config.background_blur,e=>{config.background_blur=parseInt(e.target.value,10)||0}));
@@ -48,13 +55,20 @@ addField(sg,'Enable web management',()=>buildInput('checkbox',config.web_server_
 addField(sg,'Low power mode',()=>buildInput('checkbox',config.low_power_mode,e=>{config.low_power_mode=e.target.checked}));
 addField(sg,'Auto relaunch on crash',()=>buildInput('checkbox',config.auto_relaunch_on_crash,e=>{config.auto_relaunch_on_crash=e.target.checked}));
 addField(sg,'Snap widgets to grid',()=>buildInput('checkbox',config.snap_to_grid,e=>{config.snap_to_grid=e.target.checked}));
-addField(sg,'Active page',()=>buildSelect(meta.layout_pages,config.active_page,e=>{config.active_page=e.target.value;renderPreviewWidgets()}));
+addField(sg,'Active page',()=>buildSelect(meta.layout_pages,config.active_page,e=>{selectPreviewPage(e.target.value)}));
+const pageNote=document.createElement('p');pageNote.className='helper-text';pageNote.textContent='Save changes to switch the displayed page. Create or remove pages in desktop Settings → Pages.';system.appendChild(pageNote);
 tab.appendChild(system);
 const readableRow=document.createElement('div');readableRow.className='inline-row';
 const readableBtn=document.createElement('button');readableBtn.className='secondary';readableBtn.textContent='Spread across readable pages';readableBtn.onclick=()=>callAction('readable_pages');readableRow.appendChild(readableBtn);
 const undoPages=document.createElement('button');undoPages.className='secondary';undoPages.textContent='Undo layout change';undoPages.onclick=()=>callAction('undo_layout');readableRow.appendChild(undoPages);system.appendChild(readableRow);
-const recovery=createSection('Restore previous settings');
-const recoveryInfo=document.createElement('p');recoveryInfo.className='helper-text';recoveryInfo.textContent=meta.recovery_notice||'Restore a saved backup if you need to undo a settings change. Current settings are backed up first.';recovery.appendChild(recoveryInfo);
+const recovery=createSection('Backup and restore');
+const recoveryInfo=document.createElement('p');recoveryInfo.className='helper-text';recoveryInfo.textContent=meta.recovery_notice||'Save current settings to a file, or choose a backup to restore. Current settings are backed up before restoring.';recovery.appendChild(recoveryInfo);
+const fileRow=document.createElement('div');fileRow.className='inline-row';
+const createBackupBtn=document.createElement('button');createBackupBtn.textContent='Create backup…';createBackupBtn.onclick=createBackupFile;fileRow.appendChild(createBackupBtn);
+const restoreFileBtn=document.createElement('button');restoreFileBtn.className='secondary';restoreFileBtn.textContent='Restore backup…';
+const backupFile=document.createElement('input');backupFile.type='file';backupFile.accept='.json,application/json';backupFile.hidden=true;backupFile.setAttribute('aria-label','Choose a settings backup');backupFile.onchange=()=>{const file=backupFile.files[0];backupFile.value='';if(file)restoreBackupFile(file)};
+restoreFileBtn.onclick=()=>backupFile.click();fileRow.appendChild(restoreFileBtn);fileRow.appendChild(backupFile);recovery.appendChild(fileRow);
+const automaticLabel=document.createElement('p');automaticLabel.className='helper-text';automaticLabel.textContent='Automatic backups';recovery.appendChild(automaticLabel);
 const backupRow=document.createElement('div');backupRow.className='inline-row';const backupSelect=buildSelect(meta.config_backups||[],'',()=>{},true,false);backupSelect.setAttribute('aria-label','Settings backup');backupRow.appendChild(backupSelect);
 const restoreBtn=document.createElement('button');restoreBtn.className='secondary';restoreBtn.textContent='Restore selected backup';restoreBtn.disabled=!(meta.config_backups||[]).length;
 restoreBtn.onclick=()=>{if(backupSelect.value&&window.confirm(`Restore settings from ${backupSelect.value}? Current settings will be backed up first.`))callAction('restore_backup',{name:backupSelect.value})};backupRow.appendChild(restoreBtn);recovery.appendChild(backupRow);tab.appendChild(recovery);
@@ -131,6 +145,13 @@ for(const [kind,title,program,description] of [
   addField(grid,`Path to ${program}`,()=>buildInput('text',settings[`${kind}_executable`]||'',e=>{settings[`${kind}_executable`]=e.target.value}));
   const status=meta.remote_audio_status?.[kind]||{state:'off',detail:'Disabled'};
   const note=document.createElement('p');note.className='helper-text';note.textContent=`Status: ${status.state} — ${status.detail} ${description} Leave the program path blank if it is on PATH.`;section.appendChild(note);
+  const receiver=meta.remote_audio_receivers?.[kind];
+  if(receiver){
+    const downloads=document.createElement('div');downloads.className='inline-row';
+    for(const link of receiver.links||[]){const anchor=document.createElement('a');anchor.textContent=link.label;anchor.href=link.url;anchor.target='_blank';anchor.rel='noopener noreferrer';downloads.appendChild(anchor)}
+    section.appendChild(downloads);
+    const setup=document.createElement('p');setup.className='helper-text';setup.textContent=receiver.setup_note;section.appendChild(setup);
+  }
   tab.appendChild(section);
 }
 const refresh=document.createElement('button');refresh.className='secondary';refresh.textContent='Refresh receiver status';refresh.onclick=()=>loadState();tab.appendChild(refresh);
@@ -190,7 +211,7 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;b
     <img id="preview-img" src="/api/preview" alt="Current Magic Mirror display">
     <div id="preview-error" class="preview-error" role="status" hidden>Preview unavailable. Check that Magic Mirror is running, then refresh the preview.</div>
     <div id="overlay" aria-label="Widget positions"></div>
-    <div class="preview-note"><span id="preview-hint">Drag a widget to arrange your display. Save when you’re ready.</span></div>
+    <div class="preview-note"><span id="preview-hint">Ctrl+click to select several, then drag to move together. Save when you’re ready.</span></div>
   </div>
   <div id="settings-pane">
     <div class="tabs" role="tablist" aria-label="Display settings">
@@ -264,6 +285,34 @@ async function saveConfig(){
   }catch(error){setStatus(`Could not save: ${error.message}. Your edits have been kept.`,true);return false}
   finally{setBusy(false)}
 }
+async function createBackupFile(){
+  if(busy||!state)return false;
+  if(invalidDrafts.size){setStatus('Fix the highlighted fields before creating a backup.',true);return false}
+  setBusy(true);
+  try{
+    // Open the chooser during the click, before awaiting the download.
+    const file=window.showSaveFilePicker?await window.showSaveFilePicker({suggestedName:`MagicMirror-backup-${new Date().toISOString().slice(0,10)}.json`,types:[{description:'MagicMirror backup',accept:{'application/json':['.json']}}]}):null;
+    const result=await fetchJson('/api/backup/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config})});
+    const data=new Blob([JSON.stringify(result.config,null,4)],{type:'application/json'});
+    if(file){const stream=await file.createWritable();try{await stream.write(data);await stream.close()}catch(error){await stream.abort().catch(()=>{});throw error}}
+    else{const url=URL.createObjectURL(data),link=document.createElement('a');link.href=url;link.download=result.filename;document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000)}
+    setStatus(file?'Backup saved.':'Backup download started. Check your browser downloads.');return true;
+  }catch(error){if(error.name!=='AbortError')setStatus(`Could not create backup: ${error.message}`,true);return false}
+  finally{setBusy(false)}
+}
+async function restoreBackupFile(file){
+  if(busy||!state)return false;
+  setBusy(true);
+  let candidate;
+  try{
+    if(file.size>1024*1024)throw new Error('Choose a settings backup smaller than 1 MB.');
+    candidate=JSON.parse((await file.text()).replace(/^\uFEFF/,''));
+    const result=await fetchJson('/api/backup/validate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config:candidate})});
+    if(!window.confirm(`Restore ${file.name} with ${result.widget_count} widgets? Current settings will be backed up first.`))return false;
+  }catch(error){setStatus(`Could not read backup: ${error.message}. Your settings have not changed.`,true);return false}
+  finally{setBusy(false)}
+  return callAction('restore_backup_file',{name:file.name,config:candidate});
+}
 async function callAction(action,payload={}){
   if(busy||!state)return false;
   if(dirty&&!await saveConfig())return false;
@@ -298,7 +347,7 @@ function closeFullscreen(){
   if(fullscreenInterval)clearInterval(fullscreenInterval);fullscreenInterval=null;document.getElementById('fullscreen-open').focus();
 }
 function startStream(){
-  if(streamInterval)return;refreshPreview();streamInterval=setInterval(refreshPreview,500);
+  if(streamInterval)return;img.style.visibility='';refreshPreview();streamInterval=setInterval(refreshPreview,500);
   document.getElementById('start-stream-btn').style.display='none';document.getElementById('stop-stream-btn').style.display='inline-block';
   document.getElementById('settings-pane').style.display='none';document.getElementById('container').classList.add('streaming');
   document.getElementById('preview-hint').textContent='Live preview · Updates every half second';overlay.innerHTML='';
@@ -330,9 +379,13 @@ function previewWidgetRect(name){
   const ay=['sw','s','se'].includes(anchor)?1:['nw','n','ne'].includes(anchor)?0:0.5;
   return {x:(position.x||0)-ax*width,y:(position.y||0)-ay*height,width,height};
 }
+function selectPreviewPage(page){
+  config.active_page=page;previewRects={};selectedNames.clear();renderPreviewWidgets();
+}
 function previewWidgetVisible(name){
   if((config.widget_positions[name].page||'default')!==(config.active_page||'default'))return false;
   const snapshot=meta.widget_bounds;
+  if(meta.widget_pages&&meta.widget_pages[name]!==config.widget_positions[name].page)return true;
   return !snapshot||snapshot.page!==(config.active_page||'default')||!!snapshot.widgets?.[name];
 }
 function movePreviewWidget(name,x,y){
@@ -355,7 +408,7 @@ function rectFits(name,rect,others=null,excluded=new Set()){
   if(rect.x<-1e-8||rect.y<-1e-8||rect.x+rect.width>1+1e-8||rect.y+rect.height>1+1e-8)return false;
   for(const other of sortedWidgetNames()){
     if(other===name||excluded.has(other)||!previewWidgetVisible(other))continue;const obstacle=others?.[other]||previewWidgetRect(other);
-    const gapX=12/(meta.widget_bounds?.width||1000),gapY=12/(meta.widget_bounds?.height||500);
+    const gap=meta.widget_gap??6,gapX=gap/(meta.widget_bounds?.width||1000),gapY=gap/(meta.widget_bounds?.height||500);
     if(rect.x<obstacle.x+obstacle.width+gapX-1e-8&&rect.x+rect.width>obstacle.x-gapX+1e-8&&rect.y<obstacle.y+obstacle.height+gapY-1e-8&&rect.y+rect.height>obstacle.y-gapY+1e-8)return false;
   }return true;
 }
@@ -440,6 +493,10 @@ function arrangePreviewSelection(operation){
 }
 function renderPreviewWidgets(){
   overlay.innerHTML='';if(!config.widget_positions||streamInterval)return;
+  const displayedPage=meta.active_page??meta.widget_bounds?.page??config.active_page??'default';
+  const pendingPage=(config.active_page||'default')!==displayedPage;
+  img.style.visibility=pendingPage?'hidden':'';
+  document.getElementById('preview-hint').textContent=pendingPage?`Page ${config.active_page}: save changes to display this page.`:'Drag a widget to arrange your display. Save when you’re ready.';
   for(const name of sortedWidgetNames()){
     const position=config.widget_positions[name];if(!previewWidgetVisible(name))continue;
     const element=document.createElement('div');element.className='widget-box';element.classList.toggle('locked',!!position.locked);element.classList.toggle('active',selectedNames.has(name));element.setAttribute('aria-pressed',String(selectedNames.has(name)));
@@ -710,11 +767,16 @@ def _build_state(app):
             "current_profile": config.get("active_profile_name", "default"),
             "current_scene": getattr(app, "current_scene_name", ""),
             "layout_pages": app.get_layout_pages(),
+            "active_page": config.get("active_page", "default"),
+            "widget_pages": {name: layout.get("page", "default") for name, layout in config.get("widget_positions", {}).items()},
             "widget_bounds": getattr(app, "preview_widget_bounds", {}),
+            "widget_gap": WIDGET_GAP,
+            "remote_audio_receivers": RECEIVERS,
             "widget_statuses": {name: app.get_widget_status(name) for name in config.get("widget_positions", {})},
             "remote_audio_status": app.remote_audio_manager.status() if hasattr(app, "remote_audio_manager") else {},
             "diagnostics_lines": _build_diagnostics(app),
             "background_mode_options": ["None"] + [f"Camera {i}" for i in app.detect_available_cameras()] + ["Camera", "Image", "Video", "YouTube"],
+            "background_status": getattr(app, "background_status", ""),
             "youtube_quality_options": ["Best Available", "1080p", "720p", "480p"],
             "feed_refresh_options": [
                 {"value": "900000", "label": "15 minutes"},
@@ -757,6 +819,8 @@ def _load_profile(app, name):
 
 
 def _handle_action(app, action, payload):
+    if action == "restore_backup_file":
+        return app.restore_config_data(payload.get("config"), os.path.basename(str(payload.get("name") or "selected backup")))
     if action == "restore_backup":
         return app.restore_config_backup(payload.get("name", ""))
     if action == "readable_pages":
@@ -915,6 +979,23 @@ class MagicMirrorHandler(BaseHTTPRequestHandler):
             payload = self._read_json_payload()
         except Exception as e:
             self.send_error(400, str(e))
+            return
+        if parsed.path == "/api/backup/export":
+            try:
+                # A complete backup includes credentials; only this explicit, authenticated
+                # same-origin action returns them. Ordinary state remains redacted.
+                candidate = self.server.app.call_on_ui_thread(
+                    lambda: self.server.app.validate_config_backup(_restore_redacted_values(payload.get("config", {}), self.server.app.config)))
+                self._send_json(200, {"filename": self.server.app.backup_filename(), "config": candidate})
+            except Exception:
+                self._send_json(400, {"error": "Could not create a backup. Check the current settings."})
+            return
+        if parsed.path == "/api/backup/validate":
+            try:
+                candidate = self.server.app.validate_config_backup(payload.get("config"))
+                self._send_json(200, {"widget_count": len(candidate["widget_positions"])})
+            except Exception:
+                self._send_json(400, {"error": "Choose a valid MagicMirror settings backup (.json)"})
             return
         if parsed.path == "/api/calendar-preview":
             try:

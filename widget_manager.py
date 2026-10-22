@@ -4,9 +4,11 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from datetime import datetime, date, timedelta
-from dateutil.rrule import rrulestr
 import feedparser
-from icalendar import Calendar
+from calendar_service import parse_calendar
+from weather_radar import RADAR_GIF_URL, RadarPlayer, download_radar
+from PySide6.QtCore import QRect, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QPainter
 import pytz
 import threading
 import certifi
@@ -109,6 +111,30 @@ def make_session():
 
 SESSION = make_session()
 
+def widget_timezone_name(config, widget_name):
+    settings = config.get("widget_settings", {}).get(widget_name, {})
+    return settings.get("timezone") or config.get("timezone") or "US/Central"
+
+
+def preview_calendar(config, widget_name):
+    """Fetch draft calendar settings without changing the running display."""
+    if widget_name.split("_")[0] not in {"ical", "dailyagenda", "commute"}:
+        raise ValueError("Choose a calendar widget")
+    feeds = collect_ical_feeds(config, widget_name)
+    if not feeds:
+        raise ValueError("Add a calendar URL first")
+    zone = pytz.timezone(widget_timezone_name(config, widget_name))
+    now = datetime.now(pytz.utc)
+    issues = []
+    events, failed = fetch_ical_events(feeds, now, now + timedelta(days=30), zone, issues=issues)
+    lines = []
+    for event in events[:8]:
+        local = event["start"].astimezone(zone)
+        when = local.strftime("%a %m/%d") if event["is_all_day"] else local.strftime("%a %m/%d %I:%M %p")
+        lines.append(f"{when}{' · All day' if event['is_all_day'] else ''} — {event['summary']}")
+    return {"timezone": str(zone), "events": lines, "warning": "; ".join(f"Calendar {item['calendar']}: {item['reason']}" for item in issues) if failed else ""}
+
+
 def normalize_ical_feed_entries(entries):
     normalized = []
     for entry in entries or []:
@@ -153,169 +179,47 @@ def collect_ical_feeds(config, widget_name):
 def collect_ical_urls(config, widget_name):
     return [feed["url"] for feed in collect_ical_feeds(config, widget_name)]
 
-def _normalize_ical_datetime(dt_value):
-    if dt_value is None:
-        return None, None
-    if isinstance(dt_value, datetime):
-        event_dt = dt_value
-        is_dt = True
-    elif isinstance(dt_value, date):
-        event_dt = datetime.combine(dt_value, datetime.min.time())
-        is_dt = False
-    else:
-        return None, None
-
-    if event_dt.tzinfo is None:
-        event_dt = pytz.utc.localize(event_dt)
-    else:
-        event_dt = event_dt.astimezone(pytz.utc)
-    return event_dt, is_dt
-
-
-def _get_event_end(component, event_dt, is_dt):
-    dtend_prop = component.get("dtend")
-    if dtend_prop:
-        end_dt, _ = _normalize_ical_datetime(dtend_prop.dt)
-        if end_dt is not None:
-            return end_dt
-    duration_prop = component.get("duration")
-    if duration_prop:
-        try:
-            return event_dt + duration_prop.dt
-        except Exception:
-            pass
-    return event_dt + (timedelta(days=1) if not is_dt else timedelta(hours=1))
-
-def _extract_exdates(component):
-    exdates = set()
-    exdate_props = component.get("exdate")
-    if not exdate_props:
-        return exdates
-    if not isinstance(exdate_props, list):
-        exdate_props = [exdate_props]
-    for exdate_prop in exdate_props:
-        values = getattr(exdate_prop, "dts", [])
-        for value in values:
-            ex_dt, _ = _normalize_ical_datetime(value.dt)
-            if ex_dt is not None:
-                exdates.add(ex_dt)
-    return exdates
-
-def fetch_ical_events(feed_entries, window_start=None, window_end=None):
-    all_events = []
-    had_errors = False
+def fetch_ical_events(feed_entries, window_start=None, window_end=None, display_tz=pytz.utc,
+                      feed_cache=None, issues=None):
+    """Refresh feeds independently; retain a failed feed without freezing healthy ones."""
     now = datetime.now(pytz.utc)
-    if window_start is None:
-        window_start = now
-    if window_end is None:
-        window_end = window_start + timedelta(days=180)
+    window_start = window_start or now
+    window_end = window_end or window_start + timedelta(days=180)
+    events, failures = [], []
     seen = set()
-
-    for feed in normalize_ical_feed_entries(feed_entries):
+    for index, feed in enumerate(normalize_ical_feed_entries(feed_entries)):
         url = feed["url"]
-        feed_name_override = feed.get("name", "")
-        feed_color_override = feed.get("color", "")
-        if not url or "YOUR_ICAL_URL_HERE" in url:
-            continue
+        cached = False
         try:
-            r = SESSION.get(url, timeout=10)
-            r.raise_for_status()
-            cal = Calendar.from_ical(r.content)
-            overrides = {}
-            masters = []
-            for component in cal.walk():
-                if component.name != "VEVENT":
-                    continue
-                recurrence_id_prop = component.get("recurrence-id")
-                if recurrence_id_prop:
-                    recurrence_id, _ = _normalize_ical_datetime(recurrence_id_prop.dt)
-                    event_dt, is_dt = _normalize_ical_datetime(component.get("dtstart").dt if component.get("dtstart") else None)
-                    if recurrence_id is None or event_dt is None:
-                        continue
-                    end_dt = _get_event_end(component, event_dt, is_dt)
-                    overrides[(str(component.get("uid", "")), recurrence_id)] = {
-                        "uid": str(component.get("uid", "")),
-                        "start": event_dt,
-                        "end": end_dt,
-                        "summary": str(component.get("summary", "(No title)")),
-                        "location": str(component.get("location", "")).strip(),
-                        "is_all_day": not is_dt,
-                        "source_url": url,
-                        "calendar_name": feed_name_override or str(component.get("x-wr-calname") or url),
-                        "calendar_color": feed_color_override or str(component.get("x-apple-calendar-color") or "#7dd3fc"),
-                        "status": str(component.get("status", "CONFIRMED")),
-                        "recurrence_id": recurrence_id,
-                    }
-                    continue
-                masters.append(component)
-
-            for component in masters:
-                dtstart_prop = component.get("dtstart")
-                if not dtstart_prop:
-                    continue
-
-                dtstart_raw = dtstart_prop.dt
-                summary = str(component.get("summary", "(No title)"))
-                location = str(component.get("location", "")).strip()
-                uid = str(component.get("uid", f"{summary}|{location}"))
-                event_dt, is_dt = _normalize_ical_datetime(dtstart_raw)
-                if event_dt is None:
-                    continue
-                event_end = _get_event_end(component, event_dt, is_dt)
-                exdates = _extract_exdates(component)
-                calendar_name = feed_name_override or str(cal.get("x-wr-calname") or url)
-                calendar_color = feed_color_override or str(cal.get("x-apple-calendar-color") or "#7dd3fc")
-
-                rrule_value = component.get("rrule")
-                if rrule_value:
-                    try:
-                        rule = rrulestr(rrule_value.to_ical().decode("utf-8"), dtstart=event_dt)
-                        occurrences = rule.between(window_start, window_end, inc=True)
-                    except Exception:
-                        occurrences = [event_dt]
-                else:
-                    occurrences = [event_dt]
-
-                duration = max(timedelta(minutes=1), event_end - event_dt)
-                for occurrence_dt in occurrences:
-                    if occurrence_dt in exdates:
-                        continue
-                    if occurrence_dt < window_start or occurrence_dt >= window_end:
-                        continue
-                    override = overrides.get((uid, occurrence_dt))
-                    effective_start = override["start"] if override else occurrence_dt
-                    effective_end = override["end"] if override else occurrence_dt + duration
-                    effective_summary = override["summary"] if override else summary
-                    effective_location = override["location"] if override else location
-                    effective_is_all_day = override["is_all_day"] if override else (not is_dt)
-                    effective_status = override["status"] if override else str(component.get("status", "CONFIRMED"))
-                    effective_calendar_name = override["calendar_name"] if override else calendar_name
-                    effective_calendar_color = override["calendar_color"] if override else calendar_color
-                    dedupe_key = (uid, effective_start, effective_summary, effective_location)
-                    if dedupe_key in seen:
-                        continue
-                    seen.add(dedupe_key)
-                    all_events.append({
-                        "uid": uid,
-                        "start": effective_start,
-                        "end": effective_end,
-                        "summary": effective_summary,
-                        "location": effective_location,
-                        "is_all_day": effective_is_all_day,
-                        "is_ongoing": effective_start <= now < effective_end,
-                        "is_multi_day": effective_end.date() > effective_start.date(),
-                        "source_url": url,
-                        "calendar_name": effective_calendar_name,
-                        "calendar_color": effective_calendar_color,
-                        "status": effective_status,
-                        "recurrence_id": override["recurrence_id"] if override else None,
-                    })
-        except Exception as e:
-            print(f"iCal fetch parse error {url}: {e}")
-            had_errors = True
-
-    all_events.sort(key=lambda x: x["start"])
-    return all_events, had_errors
+            response = SESSION.get(url.replace("webcal://", "https://", 1), timeout=10)
+            response.raise_for_status()
+            content = response.content
+            parsed, invalid = parse_calendar(content, window_start, window_end, display_tz, now, feed)
+            if invalid:
+                failures.append({"calendar": index + 1, "name": feed.get("name", ""), "reason": "Some invalid events were skipped", "cached": False})
+            elif feed_cache is not None:
+                feed_cache[url] = {"content": content, "updated": now}
+        except Exception:
+            previous = feed_cache.get(url) if feed_cache is not None else None
+            parsed = []
+            if previous:
+                try:
+                    parsed, _ = parse_calendar(previous["content"], window_start, window_end, display_tz, now, feed)
+                    cached = True
+                except Exception:
+                    pass
+            failures.append({"calendar": index + 1, "name": feed.get("name", ""),
+                             "reason": "Unavailable or not an iCalendar link", "cached": cached})
+        for event in parsed:
+            key = (event["uid"], event["start"], event["summary"], event["location"])
+            if key not in seen:
+                seen.add(key)
+                event["cached"] = cached
+                events.append(event)
+    if issues is not None:
+        issues.extend(failures)
+    events.sort(key=lambda event: event["start"])
+    return events, bool(failures)
 
 def get_nws_forecast_url(location):
     if location in NWS_CACHE and (time.time() - NWS_CACHE[location]["time"]) < 3600:
@@ -356,12 +260,24 @@ class BaseWidget:
         self.params = self.get_draw_params()
         self.update_timer = None
         self.last_error = ""
+        self.last_good_text = None
+        self.calendar_cache = {}
+        self.calendar_warning = ""
+        self.showing_cached = False
         self.last_updated = None
         self.last_refresh_started = None
         self.refresh_failures = 0
         self.refresh_in_progress = False
         self.ticker_scroll_x = 0
         self.last_ticker_step_time = None
+        self._cache_identity = self.cache_identity()
+
+    def cache_identity(self):
+        settings = dict(self.config.get("widget_settings", {}).get(self.widget_name, {}))
+        for key in ("font_scale", "ticker_speed"):
+            settings.pop(key, None)
+        return repr((settings, self.config.get("timezone"),
+                     collect_ical_feeds(self.config, self.widget_name) if self.widget_name.split("_")[0] in {"ical", "commute", "dailyagenda"} else None))
 
     def get_position(self, win_width, win_height):
         pos_data = self.config["widget_positions"].get(self.widget_name)
@@ -375,6 +291,10 @@ class BaseWidget:
         pass
 
     def _decorate_text(self, core_text):
+        if self.showing_cached:
+            return f"{core_text}\n\n{self.freshness_text()}"
+        if self.calendar_warning:
+            return f"{core_text}\n\n{self.calendar_warning}"
         if self.last_error:
             return f"{core_text}\n\nError: {self.last_error}"
         return core_text
@@ -383,6 +303,8 @@ class BaseWidget:
         widget_settings = self.config.get("widget_settings", {}).get(self.widget_name, {})
         is_ticker = widget_settings.get("style") == "Ticker"
         
+        if not self.last_error:
+            self.last_good_text = new_text
         decorated_text = self._decorate_text(new_text)
 
         if is_ticker:
@@ -411,10 +333,39 @@ class BaseWidget:
     def set_error(self, err, app, prefix):
         self.last_error = err
         self.refresh_failures += 1
-        self.set_text(prefix, app)
+        configuration_error = err in {"no urls", "api_key", "config", "unknown timezone", "flight", "tracking", "nws location"}
+        self.showing_cached = self.last_good_text is not None and not configuration_error
+        self.set_text(self.last_good_text if self.showing_cached else prefix, app)
+
+    def fetch_calendar(self, feeds, window_start=None, window_end=None, display_tz=pytz.utc):
+        issues = []
+        events, failed = fetch_ical_events(feeds, window_start, window_end, display_tz,
+                                           feed_cache=self.calendar_cache, issues=issues)
+        self.calendar_warning = "; ".join(
+            f"Calendar {item['calendar']}: {'using saved events' if item['cached'] else item['reason']}" for item in issues)
+        if failed and not self.calendar_warning:
+            self.calendar_warning = "Some calendars could not be updated."
+        return events, failed
+
+    def freshness_text(self):
+        if not self.last_updated:
+            return "Waiting for first update"
+        zone_name = widget_timezone_name(self.config, self.widget_name)
+        stamp = self.last_updated.astimezone(None if zone_name == "local" else pytz.timezone(zone_name))
+        return f"{'Offline · ' if self.showing_cached else ''}Updated {stamp.strftime('%b %d %I:%M %p')}"
+
+    def refresh_now(self, app):
+        # Manual refresh shares the worker guard and never adds another timer.
+        if hasattr(self, "_update_text_worker"):
+            return self.run_worker_update(app)
+        self._update_text()
+        if getattr(app, "central_widget", None):
+            app.central_widget.update()
+        return True
 
     def mark_updated(self):
-        self.last_updated = datetime.now()
+        self.showing_cached = False
+        self.last_updated = datetime.now(pytz.utc)
         self.last_refresh_started = self.last_updated
         self.last_error = ""
 
@@ -424,7 +375,18 @@ class BaseWidget:
     def run_worker_update(self, app):
         if self.refresh_in_progress:
             return False
+        identity = self.cache_identity()
+        if identity != self._cache_identity:
+            self.last_good_text = None
+            self.calendar_cache = {}
+            self.calendar_warning = ""
+            self.last_updated = None
+            self.showing_cached = False
+            if hasattr(self, "month_calendar_data"):
+                self.month_calendar_data = None
+            self._cache_identity = identity
         self.refresh_in_progress = True
+        self.begin_refresh()
 
         def worker():
             try:
@@ -508,7 +470,7 @@ class TimeWidget(BaseWidget):
         widget_settings = self.config.get("widget_settings", {}).get(self.widget_name, {})
         time_format = widget_settings.get("format", "24h")
         self.mark_updated()
-        self.text = self._decorate_text(time.strftime("%I:%M %p" if time_format == "12h" else "%H:%M"))
+        self.text = self._decorate_text(datetime.now(pytz.timezone(widget_timezone_name(self.config, self.widget_name))).strftime("%I:%M %p" if time_format == "12h" else "%H:%M"))
     def update(self, app):
         self._update_text()
         self.update_timer = app.after(1000, lambda: self.update(app))
@@ -518,7 +480,7 @@ class DateWidget(BaseWidget):
         widget_settings = self.config.get("widget_settings", {}).get(self.widget_name, {})
         date_format = widget_settings.get("format", "%A, %B %d, %Y")
         self.mark_updated()
-        self.text = self._decorate_text(time.strftime(date_format))
+        self.text = self._decorate_text(datetime.now(pytz.timezone(widget_timezone_name(self.config, self.widget_name))).strftime(date_format))
     def update(self, app):
         self._update_text()
         self.update_timer = app.after(1000, lambda: self.update(app))
@@ -526,7 +488,7 @@ class DateWidget(BaseWidget):
 class WorldClockWidget(BaseWidget):
     def _update_text(self):
         widget_settings = self.config.get("widget_settings", {}).get(self.widget_name, {})
-        timezone_str = widget_settings.get("timezone", "UTC")
+        timezone_str = widget_timezone_name(self.config, self.widget_name)
         display_name = widget_settings.get("display_name", timezone_str.split("/")[-1].replace("_", " "))
         try:
             tz = pytz.timezone(timezone_str)
@@ -582,7 +544,7 @@ class WeatherForecastWidget(BaseWidget):
             curr_emoji = self._get_emoji(current_forecast['shortForecast'])
             current_line = f"{location}\n{curr_emoji} {current_forecast['temperature']}°{current_forecast['temperatureUnit']}, {current_forecast['shortForecast']}"
 
-            central_tz = pytz.timezone("US/Central")
+            central_tz = pytz.timezone(widget_timezone_name(self.config, self.widget_name))
             daily = {}
             for p in periods:
                 dt = datetime.fromisoformat(p["startTime"])
@@ -624,7 +586,7 @@ class WeatherForecastWidget(BaseWidget):
 
 class CalendarWidget(BaseWidget):
     def _update_text(self):
-        now = datetime.now()
+        now = datetime.now(pytz.timezone(widget_timezone_name(self.config, self.widget_name)))
         cal = calendar.TextCalendar(calendar.SUNDAY)
         cal_str = cal.formatmonth(now.year, now.month)
         
@@ -643,7 +605,7 @@ class ICalWidget(BaseWidget):
         try:
             widget_settings = self.config.get("widget_settings", {}).get(self.widget_name, {})
             ical_feeds = collect_ical_feeds(self.config, self.widget_name)
-            display_tz_str = widget_settings.get("timezone", "UTC")
+            display_tz_str = widget_timezone_name(self.config, self.widget_name)
             style = widget_settings.get("style", "Agenda")
             try:
                 display_tz = pytz.timezone(display_tz_str)
@@ -655,30 +617,38 @@ class ICalWidget(BaseWidget):
                 return
 
             if style == "Month Calendar":
-                month_start = datetime.now(display_tz).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-                next_month = (month_start + timedelta(days=32)).replace(day=1)
-                all_events, had_errors = fetch_ical_events(
+                today = datetime.now(display_tz).date()
+                month_start = display_tz.localize(datetime(today.year, today.month, 1))
+                next_month_date = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+                next_month = display_tz.localize(datetime.combine(next_month_date, datetime.min.time()))
+                all_events, had_errors = self.fetch_calendar(
                     ical_feeds,
                     window_start=month_start.astimezone(pytz.utc),
                     window_end=next_month.astimezone(pytz.utc),
+                    display_tz=display_tz,
                 )
-                if not all_events and had_errors:
+                if had_errors and not all_events:
                     self.set_error("fetch", app, "iCal  Error")
                     return
                 month_events = {}
                 for event in all_events:
                     local = event["start"].astimezone(display_tz)
-                    if local < month_start or local >= next_month:
-                        continue
-                    day_key = local.date().isoformat()
-                    if day_key not in month_events:
-                        month_events[day_key] = []
-                    label = f"{local.strftime('%I:%M %p').lstrip('0')} {event['summary']}" if not event["is_all_day"] else event["summary"]
-                    month_events[day_key].append({
-                        "text": label.strip(),
-                        "color": event.get("calendar_color", "#7dd3fc"),
-                        "ongoing": event.get("is_ongoing", False),
-                    })
+                    if event["is_all_day"]:
+                        first_day = max(local.date(), month_start.date())
+                        end_day = min(event["end"].astimezone(display_tz).date(), next_month.date())
+                        days = [first_day + timedelta(days=offset) for offset in range((end_day - first_day).days)]
+                        label = event["summary"]
+                    else:
+                        if local < month_start or local >= next_month:
+                            continue
+                        days = [local.date()]
+                        label = f"{local.strftime('%I:%M %p').lstrip('0')} {event['summary']}"
+                    for day in days:
+                        month_events.setdefault(day.isoformat(), []).append({
+                            "text": label.strip(),
+                            "color": event.get("calendar_color", "#7dd3fc"),
+                            "ongoing": event.get("is_ongoing", False),
+                        })
 
                 self.month_calendar_data = {
                     "year": month_start.year,
@@ -690,9 +660,9 @@ class ICalWidget(BaseWidget):
                 self.set_text(self.month_calendar_data["month_name"], app)
                 return
 
-            all_events, had_errors = fetch_ical_events(ical_feeds)
+            all_events, had_errors = self.fetch_calendar(ical_feeds, display_tz=display_tz)
 
-            if not all_events and had_errors:
+            if had_errors and not all_events:
                 self.set_error("fetch", app, "iCal  Error")
                 return
 
@@ -730,8 +700,8 @@ class CommuteWidget(BaseWidget):
     def _update_text_worker(self, app):
         try:
             widget_settings = self.config.get("widget_settings", {}).get(self.widget_name, {})
-            ical_urls = collect_ical_urls(self.config, self.widget_name)
-            display_tz_str = widget_settings.get("timezone", "UTC")
+            ical_urls = collect_ical_feeds(self.config, self.widget_name)
+            display_tz_str = widget_timezone_name(self.config, self.widget_name)
             commute_minutes = int(widget_settings.get("commute_minutes", 25))
             prep_minutes = int(widget_settings.get("prep_minutes", 10))
             lookahead_hours = int(widget_settings.get("lookahead_hours", 24))
@@ -747,7 +717,7 @@ class CommuteWidget(BaseWidget):
                 self.set_error("no urls", app, "Set iCal URLs in widget settings")
                 return
 
-            all_events, had_errors = fetch_ical_events(ical_urls)
+            all_events, had_errors = self.fetch_calendar(ical_urls, display_tz=display_tz)
             now_utc = datetime.now(pytz.utc)
             cutoff = now_utc + timedelta(hours=lookahead_hours)
 
@@ -762,10 +732,11 @@ class CommuteWidget(BaseWidget):
                 commute_event = event
                 break
 
-            if not commute_event and had_errors:
+            if had_errors and not all_events:
                 self.set_error("fetch", app, "Commute  Error")
                 return
             if not commute_event:
+                self.mark_updated()
                 self.set_text("Commute\nNo upcoming events with a location.", app)
                 return
 
@@ -806,8 +777,8 @@ class DailyAgendaWidget(BaseWidget):
     def _update_text_worker(self, app):
         try:
             widget_settings = self.config.get("widget_settings", {}).get(self.widget_name, {})
-            ical_urls = collect_ical_urls(self.config, self.widget_name)
-            display_tz_str = widget_settings.get("timezone", "UTC")
+            ical_urls = collect_ical_feeds(self.config, self.widget_name)
+            display_tz_str = widget_timezone_name(self.config, self.widget_name)
             max_events = int(widget_settings.get("max_events", 6))
             days_ahead = int(widget_settings.get("days_ahead", 3))
 
@@ -822,9 +793,10 @@ class DailyAgendaWidget(BaseWidget):
                 self.set_error("no urls", app, "Set iCal URLs in widget settings")
                 return
 
-            all_events, had_errors = fetch_ical_events(ical_urls)
             now = datetime.now(pytz.utc)
             cutoff = now + timedelta(days=days_ahead)
+            all_events, had_errors = self.fetch_calendar(ical_urls, window_start=now, window_end=cutoff,
+                                                     display_tz=display_tz)
             items = []
 
             for event in all_events:
@@ -843,7 +815,7 @@ class DailyAgendaWidget(BaseWidget):
                 if len(items) >= max_events:
                     break
 
-            if not items and had_errors:
+            if had_errors and not all_events:
                 self.set_error("fetch", app, "Agenda  Error")
                 return
 
@@ -858,6 +830,135 @@ class DailyAgendaWidget(BaseWidget):
     def update(self, app):
         self.run_worker_update(app)
         self.update_timer = app.after(self.get_refresh_interval(), lambda: self.update(app))
+
+class WeatherRadarWidget(BaseWidget):
+    def __init__(self, config, widget_name):
+        super().__init__(config, widget_name)
+        self.gif_data = b""
+        self.player = None
+        self.closed = False
+        self.text = "Weather Radar\nLoading radar…"
+
+    def cache_identity(self):
+        # Size and refresh frequency do not change the radar source.
+        return RADAR_GIF_URL
+
+    def get_refresh_interval(self):
+        settings = self.config.get("widget_settings", {}).get(self.widget_name, {})
+        try:
+            minutes = max(1, min(60, int(settings.get("refresh_minutes", 5))))
+        except (TypeError, ValueError):
+            minutes = 5
+        return minutes * 60000
+
+    def ensure_player(self, app):
+        if self.player is None and not self.closed:
+            self.player = RadarPlayer(app, lambda data, error: self.receive_radar(app, data, error),
+                                      lambda _frame: self.redraw(app))
+            if self.gif_data:
+                self.player.install(self.gif_data)
+
+    def redraw(self, app):
+        if not self.closed and app.widget_is_visible(self.widget_name):
+            app.invalidate_text_overlay()
+            app.central_widget.update()
+
+    def refresh_now(self, app):
+        if self.closed or self.refresh_in_progress:
+            return False
+        self.ensure_player(app)
+        self.refresh_in_progress = True
+        self.begin_refresh()
+        player = self.player
+
+        def fetch():
+            try:
+                data, error = download_radar(SESSION), ""
+            except Exception:
+                data, error = None, "Radar could not refresh. Check your connection and try Refresh now."
+            try:
+                player.result_ready.emit(data, error)
+            except RuntimeError:
+                pass  # This widget was removed or reloaded while downloading.
+
+        app._widget_executor.submit(fetch)
+        return True
+
+    def receive_radar(self, app, data, error):
+        if self.closed:
+            return
+        self.refresh_in_progress = False
+        if not error and data != self.gif_data:
+            if self.player.install(data):
+                self.gif_data = data
+            else:
+                error = "The radar service returned an unreadable GIF. Try Refresh now."
+        if error:
+            self.last_error = error
+            self.refresh_failures += 1
+            self.showing_cached = bool(self.gif_data)
+            self.text = "Weather Radar\n" + error
+        else:
+            self.mark_updated()
+            self.text = "Weather Radar"
+        self.redraw(app)
+
+    def freshness_text(self):
+        status = super().freshness_text()
+        return status + (" · " + self.last_error if self.last_error else "")
+
+    def update(self, app):
+        self.refresh_now(app)
+        self.update_timer = app.after(self.get_refresh_interval(), lambda: self.update(app))
+
+    def close_resources(self):
+        self.closed = True
+        if self.player:
+            self.player.close()
+            self.player = None
+
+    def measure_rect(self, app):
+        settings = self.config.get("widget_settings", {}).get(self.widget_name, {})
+        try:
+            scale = max(0.1, min(1.0, float(settings.get("image_scale", 0.45))))
+        except (TypeError, ValueError):
+            scale = 0.45
+        size = QSize(600, 392)
+        if self.player and self.player.movie:
+            size = self.player.movie.currentImage().size()
+        width = max(120, int(app.central_widget.width() * scale))
+        target = size.scaled(width, max(1, int(app.central_widget.height() * 0.8)),
+                             Qt.AspectRatioMode.KeepAspectRatio)
+        x, y, anchor = self.get_position(app.central_widget.width(), app.central_widget.height())
+        x, y = app._get_top_left_for_anchor(anchor, (x, y), target.width(), target.height())
+        return QRect(int(x), int(y), target.width(), target.height())
+
+    def draw_in_rect(self, painter, app, rect):
+        painter.fillRect(rect, QColor(12, 18, 26))
+        movie = self.player.movie if self.player else None
+        if movie and not movie.currentImage().isNull():
+            image = movie.currentImage()
+            size = image.size().scaled(rect.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            target = QRect(0, 0, size.width(), size.height())
+            target.moveCenter(rect.center())
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawImage(target, image)
+        else:
+            painter.setFont(QFont(app.config.get("font_family", "Helvetica"), 11))
+            painter.setPen(QColor(235, 242, 250))
+            painter.drawText(rect.adjusted(10, 10, -10, -10),
+                             Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self.text)
+        if self.showing_cached:
+            status_rect = QRect(rect.left(), rect.bottom() - 27, rect.width(), 28)
+            painter.fillRect(status_rect, QColor(0, 0, 0, 210))
+            painter.setFont(QFont(app.config.get("font_family", "Helvetica"), 9))
+            painter.setPen(QColor(255, 225, 160))
+            painter.drawText(status_rect, Qt.AlignmentFlag.AlignCenter, "Refresh failed · Showing saved radar")
+        if not app.config.get("hide_widget_outlines", False):
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QColor(255, 255, 255, 45))
+            painter.drawRect(rect.adjusted(0, 0, -1, -1))
+
 
 class PhotoMemoriesWidget(BaseWidget):
     def __init__(self, config, widget_name):
@@ -1027,7 +1128,7 @@ class RssWidget(BaseWidget):
                     print(f"RSS error for {url}: {e}")
                     had_errors = True
 
-            if not entries and had_errors:
+            if had_errors:
                 self.set_error("fetch", app, "RSS  Error")
                 return
 
@@ -1126,7 +1227,8 @@ class SportsWidget(BaseWidget):
         try:
             widget_settings = self.config.get("widget_settings", {}).get(self.widget_name, {})
             league_configs = self.grouped_configs(widget_settings.get("configs") or [])
-            display_tz_str = widget_settings.get("timezone") or "local"
+            is_ticker = widget_settings.get("style") == "Ticker"
+            display_tz_str = widget_timezone_name(self.config, self.widget_name)
             try:
                 display_tz = None if display_tz_str.lower() == "local" else pytz.timezone(display_tz_str)
             except pytz.exceptions.UnknownTimeZoneError:
@@ -1165,10 +1267,10 @@ class SportsWidget(BaseWidget):
                     data, cached_at = previous
                     cached = True
 
-                formatted_scores = self.format_scores(data, league, teams, display_tz)
-                if cached:
+                formatted_scores = self.format_scores(data, league, teams, display_tz, include_empty=not is_ticker)
+                if cached and formatted_scores:
                     formatted_scores += f"\nCached scores from {cached_at.strftime('%b %d %I:%M %p')}."
-                if widget_settings.get("style") == "Ticker":
+                if is_ticker:
                     sections.extend(f"{header}: {line}" for line in formatted_scores.splitlines())
                 else:
                     sections.append(f"{header}\n{formatted_scores}")
@@ -1178,7 +1280,8 @@ class SportsWidget(BaseWidget):
                 self.refresh_failures += 1
             else:
                 self.mark_updated()
-            self.set_text("\n".join(sections) or "Sports scores unavailable.", app)
+            fallback = "" if is_ticker and not errors else "Sports scores unavailable."
+            self.set_text("\n".join(sections) or fallback, app)
 
         except Exception as e:
             print(f"Sports widget update error: {e}")
@@ -1201,7 +1304,7 @@ class SportsWidget(BaseWidget):
                         names.add(cls.normalize_team(team[key], league))
         return names
 
-    def format_scores(self, data, league, teams, display_tz):
+    def format_scores(self, data, league, teams, display_tz, *, include_empty=True):
         output = []
         teams = {self.normalize_team(team, league) for team in teams if str(team or "").strip()}
         matched = set()
@@ -1217,10 +1320,11 @@ class SportsWidget(BaseWidget):
                 seen.add(event_id)
                 matched.update(teams.intersection(event_teams))
         missing = teams - matched
-        if missing:
-            output.append(f"No games for {', '.join(sorted(team.upper() for team in missing))} on this slate.")
-        elif not output:
-            output.append("No games scheduled on this slate.")
+        if include_empty:
+            if missing:
+                output.append(f"No games for {', '.join(sorted(team.upper() for team in missing))} on this slate.")
+            elif not output:
+                output.append("No games scheduled on this slate.")
         return "\n".join(output)
 
     @staticmethod
@@ -1744,6 +1848,7 @@ WIDGET_CLASSES = {
     "worldclock": WorldClockWidget,
     "calendar": CalendarWidget,
     "weatherforecast": WeatherForecastWidget,
+    "weatherradar": WeatherRadarWidget,
     "ical": ICalWidget,
     "rss": RssWidget,
     "sports": SportsWidget,
@@ -1776,6 +1881,10 @@ class WidgetManager:
 
     def load_widgets(self):
         self.stop_updates()
+        previous = self.widgets
+        for old in previous.values():
+            if hasattr(old, "close_resources"):
+                old.close_resources()
         self.widgets = {}
         active = list(self.config.get("widget_positions", {}).keys())
 
@@ -1790,7 +1899,13 @@ class WidgetManager:
 
         for widget_name in self.config.get("widget_positions", {}).keys():
             widget_type = widget_name.split("_")[0]
-            self.widgets[widget_name] = WIDGET_CLASSES[widget_type](self.config, widget_name)
+            widget = WIDGET_CLASSES[widget_type](self.config, widget_name)
+            old = previous.get(widget_name)
+            if old and old._cache_identity == widget._cache_identity:
+                for key in ("text", "last_good_text", "showing_cached", "last_updated", "last_error", "month_calendar_data", "calendar_cache", "calendar_warning", "gif_data"):
+                    if hasattr(old, key):
+                        setattr(widget, key, getattr(old, key))
+            self.widgets[widget_name] = widget
 
         self.start_updates(self.app)
         if hasattr(self.app, "configure_ticker_timer"):
@@ -1818,13 +1933,46 @@ class WidgetManager:
 
     def shutdown(self):
         self.stop_updates()
+        for widget in self.widgets.values():
+            if hasattr(widget, "close_resources"):
+                widget.close_resources()
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.app._widget_executor = None
 
     def draw_all(self, painter, app):
-        for widget_name in app.get_sorted_widget_names():
-            if not app.widget_is_visible(widget_name):
+        raw, arranged = app.get_widget_layout_rects()
+        width, height = max(1, app.central_widget.width()), max(1, app.central_widget.height())
+        # Publish plain data from the GUI thread for the remote editor.
+        app.preview_widget_bounds = {
+            "page": app.config.get("active_page", "default"),
+            "width": width, "height": height,
+            "widgets": {name: {"x": rect.x() / width, "y": rect.y() / height,
+                               "width": rect.width() / width, "height": rect.height() / height,
+                               "raw_width": raw[name].width() / width, "raw_height": raw[name].height() / height,
+                               "raw_x": raw[name].x() / width, "raw_y": raw[name].y() / height,
+                               "fit_scale_x": app.get_widget_layout(name).get("fit_scale_x", 1),
+                               "fit_scale_y": app.get_widget_layout(name).get("fit_scale_y", 1),
+                               "position": {key: app.get_widget_layout(name).get(key)
+                                            for key in ("x", "y", "anchor")}}
+                        for name, rect in arranged.items() if not rect.isEmpty()},
+        }
+        for widget_name, target in arranged.items():
+            widget = self.widgets.get(widget_name)
+            source = raw[widget_name]
+            if not widget or target.isEmpty():
                 continue
-            w = self.widgets.get(widget_name)
-            if w:
-                w.draw(painter, app)
+            painter.save()
+            try:
+                painter.setClipRect(target)
+                if isinstance(widget, WeatherRadarWidget):
+                    widget.draw_in_rect(painter, app, target)
+                elif app.is_month_calendar(widget_name) and getattr(widget, "month_calendar_data", None):
+                    app.draw_ical_month_widget(painter, widget_name, widget.month_calendar_data, target_rect=target)
+                else:
+                    painter.translate(target.x(), target.y())
+                    painter.scale(target.width() / source.width(), target.height() / source.height())
+                    painter.translate(-source.x(), -source.y())
+                    widget.draw(painter, app)
+            finally:
+                painter.restore()
+        return arranged

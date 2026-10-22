@@ -1,4 +1,5 @@
 import sys
+from html import escape
 import json
 import os
 import secrets
@@ -36,9 +37,10 @@ from widget_manager import SESSION, SPORTS_REQUEST_HEADERS, WidgetManager, WIDGE
 from app_version import APP_VERSION, RELEASE_NOTES
 from config_store import ConfigStore
 from media_pipeline import FramePipeline, OpenCvMediaBackend, effect_settings
-from remote_audio import RemoteAudioManager, default_remote_audio_config, normalize_remote_audio_config
+from remote_audio import RECEIVERS, RemoteAudioManager, default_remote_audio_config, normalize_remote_audio_config
 import web_server
 from widget_layout import arrange_widgets, resize_widget_rect, guided_group_move, arrange_selection, layout_fits, paginate_widgets, wrapped_text_lines, resize_calendar_rect
+from youtube_playback import normalize_youtube_url, open_youtube_source, preferred_stream_urls
 import calendar
 
 # ensure requests and feedparser see a CA bundle in a bundled app
@@ -92,6 +94,7 @@ WIDGET_DISPLAY_NAMES = {
     "ical": "iCal",
     "rss": "RSS Feed",
     "weatherforecast": "Weather Forecast",
+    "weatherradar": "Weather Radar",
     "worldclock": "World Clock",
     "sports": "Sports",
     "stock": "Stocks",
@@ -126,6 +129,7 @@ WIDGET_DEFAULT_SETTINGS = {
     },
     "rss": {"urls": [], "style": "Normal", "title": "", "article_count": 5, "ticker_speed": 2},
     "weatherforecast": {"location": "Salem, IL", "style": "Normal"},
+    "weatherradar": {"refresh_minutes": 5, "image_scale": 0.45},
     "worldclock": {"timezone": "UTC"},
     "sports": {"configs": [], "style": "Normal", "timezone": "UTC", "ticker_speed": 2},
     "stock": {"symbols": ["AAPL", "GOOG"], "api_key": "", "style": "Normal", "ticker_speed": 2},
@@ -160,6 +164,7 @@ WIDGET_CATEGORIES = {
     "dailyagenda": "Calendar",
     "commute": "Calendar",
     "weatherforecast": "Weather",
+    "weatherradar": "Weather",
     "sunrise": "Weather",
     "sunrisesunset": "Weather",
     "astronomy": "Weather",
@@ -936,6 +941,13 @@ class SettingsDialog(DesignDialog):
         for button in self.findChildren(QPushButton):
             button.setAutoDefault(False)
         self.refresh_context_header()
+        self.tabs.currentChanged.connect(self.refresh_page_tab)
+
+    def refresh_page_tab(self, index):
+        if self.tabs.widget(index) == self.pages_tab:
+            self.save_current_widget_ui_to_config()
+            self.refresh_page_manager()
+            self.refresh_context_header()
 
     def polish_form_layout(self, form_layout):
         form_layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
@@ -1006,6 +1018,10 @@ class SettingsDialog(DesignDialog):
         file_layout = QHBoxLayout()
         self.background_file_input = QLineEdit()
         self.background_file_input.setText(self.config.get("background_file", ""))
+        self.background_load_timer = QTimer(self)
+        self.background_load_timer.setSingleShot(True)
+        self.background_load_timer.setInterval(600)
+        self.background_load_timer.timeout.connect(self.parent.restart_camera)
         self.background_file_input.textChanged.connect(self.live_update_background_file)
         self.browse_button = QPushButton("Browse...")
         self.browse_button.clicked.connect(self.select_background_file)
@@ -1023,6 +1039,14 @@ class SettingsDialog(DesignDialog):
         self.youtube_quality_combo.currentTextChanged.connect(self.live_update_youtube_quality)
         self.youtube_quality_label = QLabel("YouTube Quality:")
         cam_layout.addRow(self.youtube_quality_label, self.youtube_quality_combo)
+        self.youtube_feedback = QLabel(self.parent.background_status)
+        self.youtube_feedback.setObjectName("youtube_playback_status")
+        self.youtube_feedback.setWordWrap(True)
+        self.parent.background_status_changed.connect(self.youtube_feedback.setText)
+        self.youtube_retry_button = QPushButton("Load / retry video")
+        self.youtube_retry_button.clicked.connect(self.retry_youtube_video)
+        cam_layout.addRow(self.youtube_feedback)
+        cam_layout.addRow(self.youtube_retry_button)
 
         self.mirror_video_check = QCheckBox("Mirror Video")
         self.mirror_video_check.setChecked(self.config.get("mirror_video", False))
@@ -1143,11 +1167,22 @@ class SettingsDialog(DesignDialog):
         profile_btns.addWidget(self.load_profile_btn)
         profile_layout.addRow("", profile_btns)
         layout.addWidget(profile_group)
-        recovery = QGroupBox("Restore previous settings")
+        recovery = QGroupBox("Backup and restore")
         recovery_layout = QVBoxLayout(recovery)
-        notice = QLabel(self.parent.recovery_notice or "Choose a saved backup to restore. Your current settings will be backed up first.")
+        notice = QLabel(self.parent.recovery_notice or "Save current settings to a file, or choose a backup to restore. Your current settings will be backed up before restoring.")
         notice.setWordWrap(True)
         recovery_layout.addWidget(notice)
+        file_buttons = QHBoxLayout()
+        create_button = QPushButton("Create backup…")
+        create_button.setObjectName("create_backup_file")
+        create_button.clicked.connect(self.create_backup_file)
+        file_buttons.addWidget(create_button)
+        restore_file_button = QPushButton("Restore backup…")
+        restore_file_button.setObjectName("restore_backup_file")
+        restore_file_button.clicked.connect(self.restore_backup_file)
+        file_buttons.addWidget(restore_file_button)
+        recovery_layout.addLayout(file_buttons)
+        recovery_layout.addWidget(QLabel("Automatic backups"))
         self.backup_combo = QComboBox()
         self.backup_combo.addItems(self.parent.list_config_backups())
         recovery_layout.addWidget(self.backup_combo)
@@ -1158,18 +1193,49 @@ class SettingsDialog(DesignDialog):
         layout.addWidget(recovery)
         layout.addStretch()
 
+    def create_backup_file(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Create backup", self.parent.backup_filename(), "MagicMirror backup (*.json)")
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += ".json"
+        try:
+            self.save_current_widget_ui_to_config()
+            self.parent.export_config_backup(path)
+        except (OSError, ValueError, TypeError) as error:
+            QMessageBox.warning(self, "Backup failed", str(error))
+            return
+        QMessageBox.information(self, "Backup created", f"Your settings backup was saved to:\n{path}")
+
+    def restore_backup_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Restore backup", "", "MagicMirror backup (*.json);;All files (*)")
+        if not path:
+            return
+        try:
+            candidate = self.parent.read_config_backup_file(path)
+        except (OSError, ValueError, TypeError):
+            QMessageBox.warning(self, "Backup unavailable", "This file is not a valid MagicMirror settings backup. Your settings have not changed.")
+            return
+        self.confirm_backup_restore(candidate, os.path.basename(path))
+
     def restore_selected_backup(self):
         name = self.backup_combo.currentText()
         try:
-            candidate = self.parent.config_store().read_backup(name)
+            candidate = self.parent.validate_config_backup(self.parent.config_store().read_backup(name))
         except (OSError, ValueError, TypeError):
             QMessageBox.warning(self, "Backup unavailable", "This backup could not be read. Choose another backup.")
             return
+        self.confirm_backup_restore(candidate, name)
+
+    def confirm_backup_restore(self, candidate, name):
         count = len(candidate.get("widget_positions", {}))
         if QMessageBox.question(self, "Restore settings", f"Restore {name} with {count} widgets? Current settings will be backed up first.") != QMessageBox.StandardButton.Yes:
             return
         try:
-            self.parent.restore_config_backup(name)
+            self.save_current_widget_ui_to_config()
+            self.parent.restore_config_data(candidate, name)
         except (OSError, ValueError, TypeError) as error:
             QMessageBox.warning(self, "Restore failed", str(error))
             return
@@ -1272,7 +1338,7 @@ class SettingsDialog(DesignDialog):
         active_row = QHBoxLayout()
         active_row.addWidget(QLabel("Active Page:"))
         self.active_page_combo = QComboBox()
-        self.active_page_combo.setEditable(True)
+        self.active_page_combo.setEditable(False)
         self.active_page_combo.currentTextChanged.connect(self.live_update_active_page)
         active_row.addWidget(self.active_page_combo, 1)
         page_layout.addLayout(active_row)
@@ -1295,7 +1361,9 @@ class SettingsDialog(DesignDialog):
         readable = QPushButton("Spread active page across readable pages")
         readable.setToolTip("Restore natural widget sizes and place crowded widgets on additional pages. Undo is available in Edit layout.")
         def spread_pages():
+            self.save_current_widget_ui_to_config()
             message = self.parent.spread_readable_pages()
+            self.refresh_widget_list(save_current=False)
             self.refresh_page_manager()
             QMessageBox.information(self, "Readable pages", message)
         readable.clicked.connect(spread_pages)
@@ -1313,8 +1381,11 @@ class SettingsDialog(DesignDialog):
         group_layout.addLayout(group_btn_row)
         layout.addWidget(group_group)
 
-        template_group = QGroupBox("Page Templates")
+        template_group = QGroupBox("Layout Templates")
         template_group_layout = QVBoxLayout(template_group)
+        template_note = QLabel("Built-in templates add widgets to the active page. Saved templates restore the layout across all pages.")
+        template_note.setWordWrap(True)
+        template_group_layout.addWidget(template_note)
 
         template_row = QHBoxLayout()
         self.template_combo = QComboBox()
@@ -1340,6 +1411,9 @@ class SettingsDialog(DesignDialog):
         self.scene_schedule_check.setChecked(self.config.get("scene_schedule_enabled", False))
         self.scene_schedule_check.stateChanged.connect(self.live_update_scene_schedule_enabled)
         scene_layout.addWidget(self.scene_schedule_check)
+        schedule_note = QLabel("Schedules use the application timezone. For overnight rules, choose the day the rule starts. While enabled, the matching rule controls the displayed page.")
+        schedule_note.setWordWrap(True)
+        scene_layout.addWidget(schedule_note)
         self.scene_rule_list = QListWidget()
         self.scene_rule_list.currentItemChanged.connect(self.populate_scene_rule_form)
         scene_layout.addWidget(self.scene_rule_list)
@@ -1372,7 +1446,7 @@ class SettingsDialog(DesignDialog):
             days_layout.addWidget(check)
         scene_form_layout.addRow("Days:", days_widget)
         self.scene_rule_page_combo = QComboBox()
-        self.scene_rule_page_combo.setEditable(True)
+        self.scene_rule_page_combo.setEditable(False)
         scene_form_layout.addRow("Page:", self.scene_rule_page_combo)
         self.scene_rule_low_power_check = QCheckBox("Use low power mode")
         scene_form_layout.addRow("", self.scene_rule_low_power_check)
@@ -1473,6 +1547,19 @@ class SettingsDialog(DesignDialog):
             )
             note.setWordWrap(True)
             form.addRow(note)
+            downloads = QLabel("<br>".join(
+                f'<a href="{escape(link["url"], quote=True)}">{escape(link["label"])}</a>'
+                for link in RECEIVERS[kind]["links"]))
+            downloads.setObjectName(f"{kind}_download_links")
+            downloads.setWordWrap(True)
+            downloads.setTextFormat(Qt.TextFormat.RichText)
+            downloads.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+            downloads.setOpenExternalLinks(True)
+            downloads.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            form.addRow("Get the receiver:", downloads)
+            setup_note = QLabel(RECEIVERS[kind]["setup_note"])
+            setup_note.setWordWrap(True)
+            form.addRow(setup_note)
             self.remote_audio_controls[kind] = (enabled, name, executable, status)
             enabled.toggled.connect(self.live_update_remote_audio)
             name.editingFinished.connect(self.live_update_remote_audio)
@@ -1671,6 +1758,7 @@ class SettingsDialog(DesignDialog):
         self.live_update_background_mode(index)
 
     def live_update_background_mode(self, index):
+        self.background_load_timer.stop()
         text = self.background_mode_combo.currentText()
         
         if text == "None":
@@ -1700,6 +1788,8 @@ class SettingsDialog(DesignDialog):
         self.browse_button.setVisible(mode != "YouTube") # No browse for YouTube
         self.youtube_quality_label.setVisible(mode == "YouTube")
         self.youtube_quality_combo.setVisible(mode == "YouTube")
+        self.youtube_feedback.setVisible(mode == "YouTube")
+        self.youtube_retry_button.setVisible(mode == "YouTube")
         
         if mode == "YouTube":
             self.background_file_input.setPlaceholderText("Enter YouTube URL")
@@ -1721,15 +1811,28 @@ class SettingsDialog(DesignDialog):
             self.parent.restart_camera()
 
     def live_update_background_file(self, text):
-        self.config["background_file"] = text
-        # Only restart if it's a valid path or URL to avoid constant restarting while typing
-        if os.path.exists(text) or (self.config.get("background_mode") == "YouTube" and len(text) > 10):
-             self.parent.restart_camera()
+        self.background_load_timer.stop()
+        self.config["background_file"] = text.strip()
+        if self.config.get("background_mode") == "YouTube":
+            self.parent.frame_pipeline.invalidate()
+            try:
+                normalize_youtube_url(text)
+            except ValueError as error:
+                self.youtube_feedback.setText(str(error))
+                return
+            self.youtube_feedback.setText("Ready to load YouTube video…")
+            self.background_load_timer.start()
+        elif os.path.isfile(text.strip()):
+            self.background_load_timer.start()
+
+    def retry_youtube_video(self):
+        self.background_load_timer.stop()
+        self.parent.restart_camera()
 
     def live_update_youtube_quality(self, text):
         self.config["youtube_quality"] = text
-        if self.config.get("background_mode") == "YouTube" and len(self.config.get("background_file", "")) > 10:
-            self.parent.restart_camera()
+        if self.config.get("background_mode") == "YouTube":
+            self.live_update_background_file(self.config.get("background_file", ""))
 
     def live_update_mirror_video(self, state):
         self.config["mirror_video"] = self.mirror_video_check.isChecked()
@@ -1850,9 +1953,10 @@ class SettingsDialog(DesignDialog):
 
     def live_update_active_page(self, text):
         page = (text or "default").strip() or "default"
+        if page not in self.parent.get_layout_pages():
+            return
+        self.parent.cancel_layout_gesture()
         self.config["active_page"] = page
-        if page not in self.config.get("layout_pages", []):
-            self.config.setdefault("layout_pages", []).append(page)
         if hasattr(self, "page_list"):
             self.refresh_page_manager(select_page=page)
         self.refresh_context_header()
@@ -1877,13 +1981,23 @@ class SettingsDialog(DesignDialog):
         for page in pages:
             count = sum(1 for name in self.config.get("widget_positions", {}) if self.parent.get_widget_layout(name).get("page", "default") == page)
             suffix = " active" if page == active_page else ""
-            item = QListWidgetItem(f"{page} ({count} widgets){suffix}")
+            item = QListWidgetItem(f"{page} ({count} widget{'s' if count != 1 else ''}){suffix}")
             item.setData(Qt.ItemDataRole.UserRole, page)
             self.page_list.addItem(item)
             if page == select_page:
                 self.page_list.setCurrentItem(item)
         self.page_list.blockSignals(False)
 
+        page_combo = self.widget_settings_area.findChild(QComboBox, "layout_page_combo") if hasattr(self, "widget_settings_area") else None
+        if page_combo:
+            name = self.widget_settings_area.property("current_widget")
+            current_page = self.config.get("widget_positions", {}).get(name, {}).get("page", "default")
+            page_combo.blockSignals(True)
+            page_combo.clear()
+            page_combo.addItems(pages)
+            page_combo.setCurrentText(current_page)
+            page_combo.blockSignals(False)
+        selected_group = self.group_list.currentItem().data(Qt.ItemDataRole.UserRole) if self.group_list.currentItem() else None
         self.group_list.clear()
         groups = {}
         for name, layout in self.config.get("widget_positions", {}).items():
@@ -1896,6 +2010,8 @@ class SettingsDialog(DesignDialog):
             item = QListWidgetItem(f"{group} ({len(widget_names)} widgets, {', '.join(pages_for_group)})")
             item.setData(Qt.ItemDataRole.UserRole, group)
             self.group_list.addItem(item)
+            if group == selected_group:
+                self.group_list.setCurrentItem(item)
 
         self.update_page_detail()
         self.refresh_scene_rule_list()
@@ -1978,6 +2094,8 @@ class SettingsDialog(DesignDialog):
             self.sync_scene_editor_from_config()
             self.parent.apply_scene_schedule()
             self.parent.save_config()
+            self.refresh_page_manager()
+            self.refresh_context_header()
             self.refresh_diagnostics()
 
     def add_scene_rule(self):
@@ -2012,6 +2130,8 @@ class SettingsDialog(DesignDialog):
             self.sync_scene_editor_from_config()
             self.parent.apply_scene_schedule()
             self.parent.save_config()
+            self.refresh_page_manager()
+            self.refresh_context_header()
             self.refresh_diagnostics()
 
     def set_selected_scene_rule_to_active_page(self):
@@ -2060,9 +2180,7 @@ class SettingsDialog(DesignDialog):
             return
         if page not in self.config.get("layout_pages", []):
             self.config.setdefault("layout_pages", []).append(page)
-        self.config["active_page"] = page
-        self.refresh_page_manager(select_page=page)
-        self.parent.central_widget.update()
+        self.live_update_active_page(page)
         self.parent.save_config()
         self.refresh_issues()
 
@@ -2075,19 +2193,28 @@ class SettingsDialog(DesignDialog):
         reply = QMessageBox.question(
             self,
             "Remove Page",
-            f"Remove page '{page}'? Widgets on this page will move to default.",
+            f"Remove page '{page}'? Widgets will move to default, and schedules using this page will be paused.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
+        self.save_current_widget_ui_to_config()
+        self.parent.cancel_layout_gesture()
+        for rule in self.config.get("scene_schedule", []):
+            if rule.get("page") == page:
+                rule["enabled"] = False
+                rule["page"] = "default"
         for layout in self.config.get("widget_positions", {}).values():
             if layout.get("page", "default") == page:
                 layout["page"] = "default"
         self.config["layout_pages"] = [p for p in self.config.get("layout_pages", []) if p != page]
         if self.config.get("active_page") == page:
             self.config["active_page"] = "default"
+        self.refresh_widget_list(save_current=False)
         self.refresh_page_manager(select_page="default")
-        self.refresh_widget_list()
+        self.parent.current_scene_name = ""
+        self.parent.configure_ticker_timer()
+        self.refresh_context_header()
         self.parent.central_widget.update()
         self.parent.save_config()
         self.refresh_issues()
@@ -2107,6 +2234,8 @@ class SettingsDialog(DesignDialog):
         if not item:
             return
         group = item.data(Qt.ItemDataRole.UserRole)
+        self.save_current_widget_ui_to_config()
+        self.parent.cancel_layout_gesture()
         active_page = self.config.get("active_page", "default")
         moved = 0
         for layout in self.config.get("widget_positions", {}).values():
@@ -2114,8 +2243,10 @@ class SettingsDialog(DesignDialog):
                 layout["page"] = active_page
                 moved += 1
         if moved:
+            self.refresh_widget_list(save_current=False)
             self.refresh_page_manager()
-            self.refresh_widget_list()
+            self.parent.configure_ticker_timer()
+            self.refresh_context_header()
             self.parent.central_widget.update()
             self.parent.save_config()
             self.refresh_issues()
@@ -2123,6 +2254,7 @@ class SettingsDialog(DesignDialog):
     def live_update_scene_schedule_enabled(self, state):
         self.config["scene_schedule_enabled"] = self.scene_schedule_check.isChecked()
         self.parent.apply_scene_schedule()
+        self.refresh_page_manager()
         self.refresh_context_header()
         self.refresh_diagnostics()
         self.refresh_issues()
@@ -2343,11 +2475,11 @@ class SettingsDialog(DesignDialog):
         splitter.setSizes([380, 760])
         self.refresh_widget_list()
 
-    def refresh_widget_list(self):
-        # Save current settings before clearing!
+    def refresh_widget_list(self, save_current=True):
         if self.widget_settings_area.property("current_widget"):
-             self.save_current_widget_ui_to_config()
-             self.widget_settings_area.setProperty("current_widget", None)
+            if save_current:
+                self.save_current_widget_ui_to_config()
+            self.widget_settings_area.setProperty("current_widget", None)
 
         current = self.widget_list.currentItem().data(Qt.ItemDataRole.UserRole) if self.widget_list.currentItem() else None
         self.widget_list.clear()
@@ -2368,6 +2500,19 @@ class SettingsDialog(DesignDialog):
         
         if not self.widget_list.currentItem() and self.widget_list.count() > 0:
              self.widget_list.setCurrentRow(0)
+        if not self.widget_list.count():
+            self.clear_widget_settings()
+
+    def clear_widget_settings(self):
+        new_container = QWidget()
+        new_layout = QVBoxLayout(new_container)
+        new_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        new_layout.setSpacing(14)
+        new_layout.setContentsMargins(0, 0, 0, 0)
+        self.widget_settings_area = new_container
+        self.widget_settings_layout = new_layout
+        self.scroll_area.setWidget(new_container)
+        self.settings_title.setText("Widget Settings")
 
     def add_widget(self):
         widget_type = self.widget_combo.currentData(Qt.ItemDataRole.UserRole) or self.widget_combo.currentText()
@@ -2405,9 +2550,10 @@ class SettingsDialog(DesignDialog):
         self.add_button.setEnabled(bool(visible_widget_types))
 
     def apply_selected_template(self):
+        self.save_current_widget_ui_to_config()
         self.parent.apply_template(self.template_combo.currentText())
+        self.refresh_widget_list(save_current=False)
         self.refresh_page_manager()
-        self.refresh_widget_list()
 
     def refresh_template_choices(self):
         current = self.template_combo.currentText() if hasattr(self, "template_combo") else ""
@@ -2454,19 +2600,10 @@ class SettingsDialog(DesignDialog):
             return
         widget_name = current_item.data(Qt.ItemDataRole.UserRole)
         if self.parent.remove_widget_by_name(widget_name, confirm=True):
+            # The old editor belongs to the deleted widget. Never save it again.
+            self.refresh_widget_list(save_current=False)
             self.refresh_page_manager()
-            self.refresh_widget_list()
             self.refresh_issues()
-            # Clear settings area
-            new_container = QWidget()
-            new_layout = QVBoxLayout(new_container)
-            new_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-            new_layout.setSpacing(14)
-            new_layout.setContentsMargins(0, 0, 0, 0)
-            self.scroll_area.setWidget(new_container)
-            self.widget_settings_area = new_container
-            self.widget_settings_layout = new_layout
-            self.settings_title.setText("Widget Settings")
 
     def rename_widget(self):
         current_item = self.widget_list.currentItem()
@@ -2839,7 +2976,7 @@ class SettingsDialog(DesignDialog):
         page_combo.addItems(self.parent.get_layout_pages())
         if layout_cfg.get("page", "default") not in [page_combo.itemText(i) for i in range(page_combo.count())]:
             page_combo.addItem(layout_cfg.get("page", "default"))
-        page_combo.setEditable(True)
+        page_combo.setEditable(False)
         page_combo.setCurrentText(layout_cfg.get("page", "default"))
         page_combo.currentTextChanged.connect(self.save_current_widget_ui_to_config)
         add_row("Page:", page_combo)
@@ -3214,6 +3351,23 @@ class SettingsDialog(DesignDialog):
             entry.textChanged.connect(self.save_current_widget_ui_to_config)
             add_row("Max Width (chars):", entry)
 
+        elif widget_type == "weatherradar":
+            source = QLabel('Animated NOAA radar for the contiguous United States. '
+                            '<a href="https://radar.weather.gov/ridge/standard/CONUS_loop.gif">Open radar GIF</a>')
+            source.setWordWrap(True)
+            source.setOpenExternalLinks(True)
+            self.widget_settings_layout.addWidget(source)
+            refresh = QSpinBox(); refresh.setObjectName("radar_refresh_minutes")
+            refresh.setRange(1, 60)
+            refresh.setValue(settings.get("refresh_minutes", 5))
+            refresh.valueChanged.connect(self.save_current_widget_ui_to_config)
+            add_row("Refresh every (minutes):", refresh)
+            scale = QSlider(Qt.Orientation.Horizontal); scale.setObjectName("radar_scale_slider")
+            scale.setRange(10, 100)
+            scale.setValue(int(settings.get("image_scale", 0.45) * 100))
+            scale.valueChanged.connect(self.save_current_widget_ui_to_config)
+            add_row("Radar Width (% screen):", scale)
+
         elif widget_type == "photomemories":
             combo = QComboBox(); combo.setObjectName("photo_source_combo")
             combo.addItems(["Folder (Rotate)", "Single Photo"])
@@ -3385,7 +3539,7 @@ class SettingsDialog(DesignDialog):
 
     def save_current_widget_ui_to_config(self, *args): # Modified to accept *args
         widget_name = self.widget_settings_area.property("current_widget")
-        if not widget_name:
+        if not widget_name or widget_name not in self.config.get("widget_positions", {}):
             return
         
         if "widget_settings" not in self.config:
@@ -3580,6 +3734,11 @@ class SettingsDialog(DesignDialog):
             if entry:
                 try: settings["max_width_chars"] = int(entry.text())
                 except ValueError: pass
+        elif widget_type == "weatherradar":
+            refresh = self.widget_settings_area.findChild(QSpinBox, "radar_refresh_minutes")
+            if refresh: settings["refresh_minutes"] = refresh.value()
+            scale = self.widget_settings_area.findChild(QSlider, "radar_scale_slider")
+            if scale: settings["image_scale"] = scale.value() / 100.0
         elif widget_type == "photomemories":
             combo = self.widget_settings_area.findChild(QComboBox, "photo_source_combo")
             if combo:
@@ -3659,6 +3818,7 @@ class SettingsDialog(DesignDialog):
         self.parent.central_widget.update()
 
     def accept(self):
+        self.background_load_timer.stop()
         self.save_current_widget_ui_to_config()
         self.parent.save_config()
         self.parent.remote_audio_manager.apply(self.config.get("remote_audio"))
@@ -3667,6 +3827,7 @@ class SettingsDialog(DesignDialog):
         super().accept()
 
     def reject(self):
+        self.background_load_timer.stop()
         self.parent.config.clear()
         self.parent.config.update(self.original_config)
         self.parent.remote_audio_manager.apply(self.parent.config.get("remote_audio"))
@@ -3674,6 +3835,8 @@ class SettingsDialog(DesignDialog):
         self.parent.restart_camera()
         self.parent.widget_manager.config = self.parent.config
         self.parent.widget_manager.load_widgets()
+        self.parent.apply_performance_settings()
+        self.parent.apply_scene_schedule()
         if self.original_config.get("web_server_enabled"):
             self.parent.start_web_server()
         else:
@@ -3697,6 +3860,7 @@ class MagicMirrorApp(QMainWindow):
     ui_call_requested = Signal(object)
     background_image_ready = Signal(int, object, str, float)
     background_source_ready = Signal(int, object, str)
+    background_status_changed = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -3712,6 +3876,7 @@ class MagicMirrorApp(QMainWindow):
         self.layout_feedback = ""
         self.layout_blocked = False
         self.error_message = ""
+        self.background_status = ""
         self.config_mutex = QMutex()
         self.web_server = None
         self.preview_image_data = None
@@ -3905,59 +4070,7 @@ class MagicMirrorApp(QMainWindow):
             self.timer.start(max(1, int(1000 / self.get_target_render_fps())))
 
     def get_preferred_youtube_stream_urls(self, info):
-        formats = info.get("formats") or []
-        quality_targets = {
-            "480p": 480,
-            "720p": 720,
-            "1080p": 1080,
-        }
-        quality_pref = self.config.get("youtube_quality", "Best Available")
-        target_height = quality_targets.get(quality_pref)
-        candidates = []
-        for fmt in formats:
-            url = fmt.get("url")
-            if not url or fmt.get("vcodec") == "none" or fmt.get("has_drm"):
-                continue
-            protocol = (fmt.get("protocol") or "").lower()
-            ext = (fmt.get("ext") or "").lower()
-            vcodec = (fmt.get("vcodec") or "").lower()
-            height = int(fmt.get("height") or 0)
-            width = int(fmt.get("width") or 0)
-            fps = int(fmt.get("fps") or 0)
-            tbr = float(fmt.get("tbr") or 0.0)
-
-            # OpenCV is generally more reliable with direct MP4/H.264 streams than HLS or DASH manifests.
-            protocol_penalty = 1 if "m3u8" in protocol else 0
-            ext_score = 2 if ext in {"mp4", "m4v", "mov"} else 1 if ext in {"webm", "mkv"} else 0
-            codec_score = 2 if any(token in vcodec for token in ("avc", "h264")) else 1
-            if target_height:
-                height_distance = abs(height - target_height) if height else 9999
-                overshoot_penalty = 1 if height and height > target_height else 0
-            else:
-                height_distance = 0
-                overshoot_penalty = 0
-
-            candidates.append((
-                protocol_penalty,
-                overshoot_penalty,
-                height_distance,
-                -codec_score,
-                -ext_score,
-                -height,
-                -width,
-                -fps,
-                -tbr,
-                url,
-            ))
-
-        candidates.sort()
-        urls = [candidate[-1] for candidate in candidates]
-
-        direct_url = info.get("url")
-        if direct_url and direct_url not in urls:
-            urls.append(direct_url)
-
-        return urls
+        return preferred_stream_urls(info, self.config.get("youtube_quality", "Best Available"))
 
     def get_default_widget_settings(self, widget_type):
         settings = json.loads(json.dumps(WIDGET_REGISTRY.get(widget_type, {}).get("default_settings", {})))
@@ -3986,7 +4099,8 @@ class MagicMirrorApp(QMainWindow):
         while f"{widget_type}_{i}" in self.config["widget_positions"]:
             i += 1
         widget_name = f"{widget_type}_{i}"
-        self.config["widget_positions"][widget_name] = {"x": 0.5, "y": 0.5, "anchor": "center", **default_layout_meta()}
+        self.config["widget_positions"][widget_name] = {"x": 0.5, "y": 0.5, "anchor": "center", **default_layout_meta(),
+                                                        "page": self.config.get("active_page", "default")}
         self.config["widget_settings"][widget_name] = self.get_default_widget_settings(widget_type)
         self.widget_manager.load_widgets()
         self.central_widget.update()
@@ -4007,6 +4121,10 @@ class MagicMirrorApp(QMainWindow):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return False
+        self.cancel_layout_gesture()
+        self.selected_widgets.discard(widget_name)
+        self.widget_delete_hitboxes.pop(widget_name, None)
+        self.widget_resize_hitboxes.pop(widget_name, None)
         self.config["widget_positions"].pop(widget_name, None)
         self.config["widget_settings"].pop(widget_name, None)
         self.widget_manager.load_widgets()
@@ -4214,7 +4332,8 @@ class MagicMirrorApp(QMainWindow):
             "News Wall": {"time": (0.05, 0.06), "date": (0.05, 0.17), "rss": (0.58, 0.18)},
         }
         for idx, wtype in enumerate(template_map.get(template_name, []), start=1):
-            existing = [name for name in self.config.get("widget_positions", {}) if name.startswith(f"{wtype}_")]
+            existing = [name for name in self.config.get("widget_positions", {})
+                        if name.startswith(f"{wtype}_") and self.get_widget_layout(name).get("page") == self.config.get("active_page", "default")]
             if existing:
                 continue
             name = self.add_widget_by_type(wtype)
@@ -4421,14 +4540,19 @@ class MagicMirrorApp(QMainWindow):
             item["locked"] = bool(item.get("locked"))
             item["fixed_size"] = bool(item.get("fixed_size", False))
             item["anchor"] = item.get("anchor") if item.get("anchor") in {"nw", "n", "ne", "w", "center", "e", "sw", "s", "se"} else "nw"
-            item["page"] = str(item.get("page") or "default")
+            item["page"] = str(item.get("page") or "default").strip() or "default"
             item["group"] = str(item.get("group") or "")
             cleaned_positions[name.strip()] = item
         config["widget_positions"] = cleaned_positions
 
-        config["layout_pages"] = [str(page).strip() for page in config.get("layout_pages", []) if str(page).strip()]
+        config["layout_pages"] = list(dict.fromkeys(str(page).strip() for page in config.get("layout_pages", []) if str(page).strip()))
         if "default" not in config["layout_pages"]:
             config["layout_pages"].insert(0, "default")
+        for layout in cleaned_positions.values():
+            if layout["page"] not in config["layout_pages"]:
+                config["layout_pages"].append(layout["page"])
+        active_page = str(config.get("active_page") or "default").strip()
+        config["active_page"] = active_page if active_page in config["layout_pages"] else "default"
 
         normalized_rules = []
         def clean_time(value, fallback):
@@ -4453,8 +4577,6 @@ class MagicMirrorApp(QMainWindow):
                 "page": str(rule.get("page") or "default").strip() or "default",
                 "low_power_mode": bool(rule.get("low_power_mode")),
             })
-        if not normalized_rules:
-            normalized_rules = json.loads(json.dumps(DEFAULT_SCENE_SCHEDULE))
         config["scene_schedule"] = normalized_rules
         return config
 
@@ -4480,13 +4602,45 @@ class MagicMirrorApp(QMainWindow):
         except (OSError, ValueError, TypeError):
             return None
 
+    @staticmethod
+    def backup_filename():
+        return "MagicMirror-backup-" + datetime.now().strftime("%Y-%m-%d-%H%M%S") + ".json"
+
+    @classmethod
+    def validate_config_backup(cls, candidate):
+        # Do not turn an unrelated JSON file into defaults and replace the display.
+        if not isinstance(candidate, dict):
+            raise ValueError("Choose a MagicMirror settings backup (.json)")
+        for key in ("widget_positions", "widget_settings"):
+            values = candidate.get(key)
+            if not isinstance(values, dict) or any(not isinstance(value, dict) for value in values.values()):
+                raise ValueError("Choose a MagicMirror settings backup (.json)")
+        try:
+            return cls.normalized_config(candidate)
+        except (ValueError, TypeError, KeyError, OverflowError) as error:
+            raise ValueError("This backup contains invalid settings") from error
+
+    def read_config_backup_file(self, path):
+        with open(path, encoding="utf-8-sig") as handle:
+            return self.validate_config_backup(json.load(handle))
+
+    def export_config_backup(self, path):
+        candidate = self.validate_config_backup(self.config)
+        ConfigStore(path, self.validate_config_backup).save(candidate)
+
     def restore_config_backup(self, name):
-        restored = self.config_store().read_backup(name)
+        return self.restore_config_data(self.config_store().read_backup(name), name)
+
+    def restore_config_data(self, candidate, name):
+        restored = self.validate_config_backup(candidate)
         store = self.config_store()
-        # Complete the backup and atomic write before changing the live display.
-        store.backup(MAX_CONFIG_BACKUPS)
+        # Preserve live edits as well as saved settings before the atomic replacement.
+        store.backup(MAX_CONFIG_BACKUPS, config=self.config)
         store.save(restored)
-        self.replace_remote_config(restored)
+        self.replace_remote_config(restored, persist=False)
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.selected_widgets.clear()
         self.recovery_notice = f"Restored settings from {name}."
         return self.recovery_notice
 
@@ -4498,7 +4652,9 @@ class MagicMirrorApp(QMainWindow):
         self.save_config(create_backup=not bool(self.recovery_notice))
 
     def migrate_config_schema(self):
-        self.config = self.normalized_config(self.config)
+        # Settings dialogs and widget workers share this object across saves.
+        normalized = self.normalized_config(self.config)
+        self.config.update(normalized)
         self.config.setdefault("layout_pages", list(DEFAULT_LAYOUT_PAGES))
         if not self.config.get("active_page"):
             self.config["active_page"] = "default"
@@ -4519,7 +4675,8 @@ class MagicMirrorApp(QMainWindow):
 
     def get_widget_layout(self, widget_name):
         positions = self.config.setdefault("widget_positions", {})
-        layout = positions.setdefault(widget_name, {"x": 0.5, "y": 0.5, "anchor": "center"})
+        # Reading a stale editor, status label, or hitbox must not recreate a widget.
+        layout = positions.get(widget_name, {"x": 0.5, "y": 0.5, "anchor": "center"})
         meta = default_layout_meta()
         for key, value in meta.items():
             if key == "visibility_rules":
@@ -4552,6 +4709,8 @@ class MagicMirrorApp(QMainWindow):
         return names
 
     def widget_is_visible(self, widget_name, now=None):
+        if widget_name not in self.config.get("widget_positions", {}):
+            return False
         layout = self.get_widget_layout(widget_name)
         active_page = self.config.get("active_page", "default")
         if layout.get("page", "default") != active_page:
@@ -4559,51 +4718,40 @@ class MagicMirrorApp(QMainWindow):
         rules = layout.get("visibility_rules", {})
         if not rules.get("enabled"):
             return True
-        if now is None:
-            now = datetime.now()
-        days = rules.get("days") or []
-        if days:
-            day_name = now.strftime("%a").lower()
-            normalized = {str(day).strip().lower()[:3] for day in days if str(day).strip()}
-            if day_name not in normalized:
-                return False
+        now = self.schedule_now(now)
         bg_modes = rules.get("background_modes") or []
         if bg_modes and self.config.get("background_mode") not in bg_modes:
             return False
-        start_time = (rules.get("start_time") or "").strip()
-        end_time = (rules.get("end_time") or "").strip()
-        if start_time and end_time:
-            try:
-                current_minutes = now.hour * 60 + now.minute
-                start_hours, start_minutes = [int(part) for part in start_time.split(":", 1)]
-                end_hours, end_minutes = [int(part) for part in end_time.split(":", 1)]
-                start_total = start_hours * 60 + start_minutes
-                end_total = end_hours * 60 + end_minutes
-                if start_total <= end_total:
-                    if not (start_total <= current_minutes <= end_total):
-                        return False
-                else:
-                    if end_total < current_minutes < start_total:
-                        return False
-            except Exception:
-                pass
-        return True
+        if rules.get("start_time") and rules.get("end_time"):
+            return self._scheduled_window_matches(rules, now)
+        return self._days_match(rules.get("days", []), now)
+
+    def schedule_now(self, now=None):
+        timezone = pytz.timezone(self.config.get("timezone", "US/Central"))
+        if now is None:
+            return datetime.now(timezone)
+        return now.astimezone(timezone) if now.tzinfo is not None else now
 
     @staticmethod
-    def _time_window_matches(start_time, end_time, now):
-        if not start_time or not end_time:
-            return False
+    def _window_minutes(start_time, end_time):
+        values = []
+        for value in (start_time, end_time):
+            hours, minutes = [int(part) for part in value.split(":", 1)]
+            if not 0 <= hours <= 23 or not 0 <= minutes <= 59:
+                raise ValueError("Invalid schedule time")
+            values.append(hours * 60 + minutes)
+        return values
+
+    @classmethod
+    def _time_window_matches(cls, start_time, end_time, now):
         try:
-            start_hours, start_minutes = [int(part) for part in start_time.split(":", 1)]
-            end_hours, end_minutes = [int(part) for part in end_time.split(":", 1)]
-        except (TypeError, ValueError):
+            start, end = cls._window_minutes(start_time, end_time)
+        except (AttributeError, TypeError, ValueError):
             return False
-        current_minutes = now.hour * 60 + now.minute
-        start_total = start_hours * 60 + start_minutes
-        end_total = end_hours * 60 + end_minutes
-        if start_total <= end_total:
-            return start_total <= current_minutes <= end_total
-        return current_minutes >= start_total or current_minutes <= end_total
+        current = now.hour * 60 + now.minute
+        if start == end:
+            return True
+        return start <= current < end if start < end else current >= start or current < end
 
     @staticmethod
     def _days_match(days, now):
@@ -4613,26 +4761,33 @@ class MagicMirrorApp(QMainWindow):
         normalized = {str(day).strip().lower()[:3] for day in days if str(day).strip()}
         return day_name in normalized
 
+    @classmethod
+    def _scheduled_window_matches(cls, rule, now):
+        start_time, end_time = rule.get("start_time", ""), rule.get("end_time", "")
+        if not cls._time_window_matches(start_time, end_time, now):
+            return False
+        start, end = cls._window_minutes(start_time, end_time)
+        # After midnight belongs to the weekday on which an overnight rule began.
+        day = now - timedelta(days=1) if start > end and now.hour * 60 + now.minute < end else now
+        return cls._days_match(rule.get("days", []), day)
+
     def get_matching_scene_rule(self, now=None):
         if not self.config.get("scene_schedule_enabled", False):
             return None
-        now = now or datetime.now()
+        now = self.schedule_now(now)
+        pages = self.get_layout_pages()
         for rule in self.config.get("scene_schedule", []):
-            if not rule.get("enabled"):
-                continue
-            if not self._days_match(rule.get("days", []), now):
-                continue
-            if self._time_window_matches(rule.get("start_time", ""), rule.get("end_time", ""), now):
+            if rule.get("enabled") and rule.get("page", "default") in pages and self._scheduled_window_matches(rule, now):
                 return rule
         return None
 
     def get_next_scene_summary(self):
         if not self.config.get("scene_schedule_enabled", False):
             return "Scene scheduler is off"
-        now = datetime.now()
+        now = self.schedule_now()
         candidates = []
         for rule in self.config.get("scene_schedule", []):
-            if not rule.get("enabled"):
+            if not rule.get("enabled") or rule.get("page", "default") not in self.get_layout_pages():
                 continue
             start_time = rule.get("start_time", "")
             try:
@@ -4667,9 +4822,8 @@ class MagicMirrorApp(QMainWindow):
 
         changed = False
         page = (rule.get("page") or "default").strip() or "default"
-        if page not in self.config.get("layout_pages", []):
-            self.config.setdefault("layout_pages", []).append(page)
         if self.config.get("active_page") != page:
+            self.cancel_layout_gesture()
             self.config["active_page"] = page
             changed = True
 
@@ -4710,6 +4864,7 @@ class MagicMirrorApp(QMainWindow):
         self.media_backend_name, self.source_fps = "none", 0.0
         self.central_widget.set_pixmap(QPixmap())
         self.clear_error_message()
+        self.set_background_status("")
         if mode == "None":
             return
         if mode == "Image":
@@ -4731,21 +4886,27 @@ class MagicMirrorApp(QMainWindow):
                 self.apply_background_source(self.frame_pipeline.generation, backend, "")
                 return
         config = json.loads(json.dumps(self.config))
+        generation = self.frame_pipeline.generation
+        if mode == "YouTube":
+            try:
+                config["background_file"] = normalize_youtube_url(config.get("background_file", ""))
+            except ValueError as error:
+                self.set_background_status(str(error))
+                self.show_error(str(error))
+                return
+            self.set_background_status("Loading YouTube video…")
         def open_source():
             if mode == "YouTube":
-                import yt_dlp
-                options = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 10}
-                with yt_dlp.YoutubeDL(options) as downloader:
-                    info = downloader.extract_info(config.get("background_file", ""), download=False)
-                sources = self.get_preferred_youtube_stream_urls(info)
-            else:
-                sources = [config.get("camera_index", 0) if mode == "Camera" else config.get("background_file", "")]
-            for source in sources:
-                backend = OpenCvMediaBackend(source, {"Camera": "camera", "Video": "video", "YouTube": "youtube"}[mode])
-                if backend.start():
-                    return backend
-            return None
+                return open_youtube_source(config["background_file"], config.get("youtube_quality", "Best Available"),
+                    lambda: generation == self.frame_pipeline.generation and not self.frame_pipeline.closed)
+            source = config.get("camera_index", 0) if mode == "Camera" else config.get("background_file", "")
+            backend = OpenCvMediaBackend(source, "camera" if mode == "Camera" else "video")
+            return backend if backend.start() else None
         self.frame_pipeline.open_source(open_source)
+
+    def set_background_status(self, message):
+        self.background_status = message
+        self.background_status_changed.emit(message)
 
     def start_background_timer(self):
         if not getattr(self, "timer", None):
@@ -4763,8 +4924,11 @@ class MagicMirrorApp(QMainWindow):
                     backend.stop()
             return
         if error or backend is None:
+            self.set_background_status(error or "Could not open the background.")
             self.show_error(error or "Could not open the background.")
             return
+        if self.config.get("background_mode") == "YouTube":
+            self.set_background_status("YouTube video is playing.")
         self.media_backend = backend
         self.media_backend_name = backend.backend_name
         self.source_fps = backend.get_fps() if hasattr(backend, "get_fps") else 0.0
@@ -4780,6 +4944,7 @@ class MagicMirrorApp(QMainWindow):
                 self.error_message = ""
             self._background_error = ""
         elif error:
+            self.set_background_status(error)
             self._background_error = error
             self.show_error(error)
             if self.config.get("background_mode") == "YouTube" and time.monotonic() - getattr(self, "_last_background_retry", 0) > 15:
@@ -5032,9 +5197,9 @@ class MagicMirrorApp(QMainWindow):
     def get_widget_resize_value(self, widget_name):
         settings = self.config.setdefault("widget_settings", {}).setdefault(widget_name, {})
         widget_type = widget_name.split("_")[0]
-        if widget_type == "photomemories":
+        if widget_type in {"photomemories", "weatherradar"}:
             try:
-                return float(settings.get("image_scale", 0.35))
+                return float(settings.get("image_scale", 0.45 if widget_type == "weatherradar" else 0.35))
             except (TypeError, ValueError):
                 return 0.35
         try:
@@ -5045,7 +5210,7 @@ class MagicMirrorApp(QMainWindow):
     def set_widget_resize_value(self, widget_name, value):
         settings = self.config.setdefault("widget_settings", {}).setdefault(widget_name, {})
         widget_type = widget_name.split("_")[0]
-        if widget_type == "photomemories":
+        if widget_type in {"photomemories", "weatherradar"}:
             # Resizing changes only geometry; keep the currently selected photo.
             settings["image_scale"] = max(0.1, min(1.0, float(value)))
             return
@@ -5217,6 +5382,9 @@ class MagicMirrorApp(QMainWindow):
         if not widget:
             return None
         widget_type = widget_name.split("_")[0]
+
+        if widget_type == "weatherradar":
+            return widget.measure_rect(self)
 
         photo_path = getattr(widget, "current_photo_path", "")
         photo = QPixmap(photo_path) if photo_path and os.path.exists(photo_path) else QPixmap()
@@ -5884,7 +6052,7 @@ class MagicMirrorApp(QMainWindow):
                     self.push_undo_snapshot(); data["undo_pushed"] = True
                 data["resize_rects"][name] = rect
             return
-        is_photo = name.split("_")[0] == "photomemories"
+        is_photo = name.split("_")[0] in {"photomemories", "weatherradar"}
         lower, upper = (0.1, 1.0) if is_photo else (0.5, 3.0)
         rect, ratio = resize_widget_rect(
             data["start_bbox"], position - data["start_pos"], self.central_widget.rect(),
@@ -5994,10 +6162,11 @@ class MagicMirrorApp(QMainWindow):
             self.widget_delete_hitboxes = {}
             self.widget_resize_hitboxes = {}
             self.add_widget_button_rect = None
+            # Rebuild with the edited settings, retain cached content, and refresh every widget.
+            self.widget_manager.config = self.config
+            self.widget_manager.load_widgets()
         self.refresh_overlay_buttons()
         self.central_widget.update()
-        # Removed the popup message
-        # QMessageBox.information(self, "Edit Mode", f"Drag and drop is now {'enabled' if self.edit_mode else 'disabled'}.")
 
     def resizeEvent(self, event):
         self.refresh_overlay_buttons()
@@ -6062,7 +6231,7 @@ class MagicMirrorApp(QMainWindow):
     def request_remote_config_replace(self, new_config):
         self.remote_config_replace_requested.emit(new_config)
 
-    def replace_remote_config(self, new_config):
+    def replace_remote_config(self, new_config, persist=True):
         try:
             validated = self.normalized_config(new_config)
         except ValueError as e:
@@ -6071,7 +6240,8 @@ class MagicMirrorApp(QMainWindow):
         with QMutexLocker(self.config_mutex):
             self.config.clear()
             self.config.update(validated)
-        self.save_config()
+        if persist:
+            self.save_config()
         self.apply_remote_config()
 
     def queue_widget_text_update(self, widget_name, text, is_ticker=False):
