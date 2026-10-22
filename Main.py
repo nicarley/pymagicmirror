@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QPushButton, QLineEdit, QCheckBox, QDialogButtonBox, QWidget, QHBoxLayout,
     QMessageBox, QSizePolicy, QTabWidget, QComboBox, QSlider, QColorDialog,
     QListWidgetItem, QScrollArea, QSplitter, QFrame, QGroupBox, QFormLayout,
-    QInputDialog, QFileDialog, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QBoxLayout
+    QInputDialog, QFileDialog, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QBoxLayout, QMenu
 )
 from PySide6.QtGui import QImage, QPixmap, QPainter, QColor, QFont, QFontMetrics, QIcon, QFontDatabase, QBrush, QPen, QPalette
 from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QRect, QBuffer, QIODevice, QMutex, QMutexLocker, Signal, QUrl, QThread
@@ -32,9 +32,13 @@ try:
     import psutil
 except ImportError:
     psutil = None
-from widget_manager import SESSION, SPORTS_REQUEST_HEADERS, WidgetManager, WIDGET_CLASSES
+from widget_manager import SESSION, SPORTS_REQUEST_HEADERS, WidgetManager, WIDGET_CLASSES, widget_timezone_name, preview_calendar, collect_ical_feeds
+from app_version import APP_VERSION, RELEASE_NOTES
+from config_store import ConfigStore
+from media_pipeline import FramePipeline, OpenCvMediaBackend, effect_settings
 from remote_audio import RemoteAudioManager, default_remote_audio_config, normalize_remote_audio_config
 import web_server
+from widget_layout import arrange_widgets, resize_widget_rect, guided_group_move, arrange_selection, layout_fits, paginate_widgets, wrapped_text_lines, resize_calendar_rect
 import calendar
 
 # ensure requests and feedparser see a CA bundle in a bundled app
@@ -109,9 +113,9 @@ WIDGET_DISPLAY_NAMES = {
 }
 
 WIDGET_DEFAULT_SETTINGS = {
-    "ical": {"feeds": [], "timezone": "US/Central", "style": "Agenda", "day_event_limit": 2},
-    "commute": {"urls": [], "timezone": "US/Central", "commute_minutes": 25, "prep_minutes": 10, "lookahead_hours": 24},
-    "dailyagenda": {"urls": [], "timezone": "US/Central", "max_events": 6, "days_ahead": 3},
+    "ical": {"feeds": [], "timezone": "", "style": "Agenda", "day_event_limit": 2},
+    "commute": {"urls": [], "timezone": "", "commute_minutes": 25, "prep_minutes": 10, "lookahead_hours": 24},
+    "dailyagenda": {"urls": [], "timezone": "", "max_events": 6, "days_ahead": 3},
     "photomemories": {
         "source_mode": "folder",
         "single_file": "",
@@ -486,6 +490,9 @@ def default_layout_meta():
     return {
         "width": 0.18,
         "height": 0.08,
+        "fixed_size": False,
+        "fit_scale_x": 1.0,
+        "fit_scale_y": 1.0,
         "z": 0,
         "locked": False,
         "page": "default",
@@ -522,53 +529,6 @@ class BaseMediaBackend:
         pass
 
 
-class OpenCvMediaBackend(BaseMediaBackend):
-    backend_name = "opencv"
-
-    def __init__(self, source, source_kind="video"):
-        self.source = source
-        self.source_kind = source_kind
-        self.cap = None
-        self.fps = 0.0
-
-    def start(self):
-        self.cap = cv2.VideoCapture(self.source)
-        if not self.cap or not self.cap.isOpened():
-            self.cap = None
-            return False
-        try:
-            detected_fps = float(self.cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        except Exception:
-            detected_fps = 0.0
-        if detected_fps <= 1 or detected_fps > 240:
-            detected_fps = 0.0
-        self.fps = detected_fps
-        try:
-            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        except Exception:
-            pass
-        return True
-
-    def stop(self):
-        if self.cap and self.cap.isOpened():
-            self.cap.release()
-        self.cap = None
-
-    def is_open(self):
-        return self.cap is not None and self.cap.isOpened()
-
-    def get_frame(self):
-        if not self.is_open():
-            return None
-        ret, frame = self.cap.read()
-        if not ret:
-            return None
-        return frame
-
-    def get_fps(self):
-        return self.fps
-
-
 class QtVideoMediaBackend(BaseMediaBackend):
     backend_name = "qt"
 
@@ -579,6 +539,7 @@ class QtVideoMediaBackend(BaseMediaBackend):
         self.audio = None
         self.video_sink = None
         self.latest_pixmap = QPixmap()
+        self.latest_image = QImage()
 
     def start(self):
         if not (QMediaPlayer and QVideoSink):
@@ -602,7 +563,7 @@ class QtVideoMediaBackend(BaseMediaBackend):
         image = frame.toImage()
         if image.isNull():
             return
-        self.latest_pixmap = QPixmap.fromImage(image)
+        self.latest_image = image.copy()
 
     def stop(self):
         if self.player is not None:
@@ -611,12 +572,16 @@ class QtVideoMediaBackend(BaseMediaBackend):
         self.video_sink = None
         self.audio = None
         self.latest_pixmap = QPixmap()
+        self.latest_image = QImage()
 
     def is_open(self):
         return self.player is not None
 
     def get_pixmap(self):
-        return self.latest_pixmap
+        return QPixmap.fromImage(self.latest_image)
+
+    def get_image(self):
+        return self.latest_image
 
     def get_volume(self):
         return self.volume
@@ -883,6 +848,7 @@ class OnboardingDialog(DesignDialog):
 
 class SettingsDialog(DesignDialog):
     sports_teams_loaded = Signal(str, object, bool)
+    calendar_preview_ready = Signal(str, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -896,11 +862,12 @@ class SettingsDialog(DesignDialog):
         self.resize(min(1240, available.width() - 40), min(820, available.height() - 60))
         self._sports_team_requests = set()
         self.sports_teams_loaded.connect(self.on_sports_teams_loaded)
+        self.calendar_preview_ready.connect(self.show_calendar_preview)
 
         self.layout = QVBoxLayout(self)
         self.layout.setContentsMargins(28, 24, 28, 20)
         self.layout.setSpacing(16)
-        title = QLabel("MagicMirror")
+        title = QLabel(f"MagicMirror  {APP_VERSION}")
         title.setObjectName("dialogTitle")
         self.layout.addWidget(title)
         self.context_header = QLabel()
@@ -1119,6 +1086,14 @@ class SettingsDialog(DesignDialog):
                 self.refresh_interval_combo.setCurrentText(name)
         self.refresh_interval_combo.currentTextChanged.connect(self.live_update_refresh_interval)
         sys_layout.addRow("Feed Refresh:", self.refresh_interval_combo)
+        self.timezone_combo = QComboBox()
+        self.timezone_combo.addItems(pytz.common_timezones)
+        zone = self.config.get("timezone", "US/Central")
+        if self.timezone_combo.findText(zone) < 0:
+            self.timezone_combo.addItem(zone)
+        self.timezone_combo.setCurrentText(zone)
+        self.timezone_combo.currentTextChanged.connect(lambda value: self.config.update(timezone=value))
+        sys_layout.addRow("Default timezone:", self.timezone_combo)
         
         self.web_server_check = QCheckBox("Enable Web Management")
         self.web_server_check.setChecked(self.config.get("web_server_enabled", False))
@@ -1168,7 +1143,37 @@ class SettingsDialog(DesignDialog):
         profile_btns.addWidget(self.load_profile_btn)
         profile_layout.addRow("", profile_btns)
         layout.addWidget(profile_group)
+        recovery = QGroupBox("Restore previous settings")
+        recovery_layout = QVBoxLayout(recovery)
+        notice = QLabel(self.parent.recovery_notice or "Choose a saved backup to restore. Your current settings will be backed up first.")
+        notice.setWordWrap(True)
+        recovery_layout.addWidget(notice)
+        self.backup_combo = QComboBox()
+        self.backup_combo.addItems(self.parent.list_config_backups())
+        recovery_layout.addWidget(self.backup_combo)
+        restore_button = QPushButton("Restore selected backup")
+        restore_button.setEnabled(self.backup_combo.count() > 0)
+        restore_button.clicked.connect(self.restore_selected_backup)
+        recovery_layout.addWidget(restore_button)
+        layout.addWidget(recovery)
         layout.addStretch()
+
+    def restore_selected_backup(self):
+        name = self.backup_combo.currentText()
+        try:
+            candidate = self.parent.config_store().read_backup(name)
+        except (OSError, ValueError, TypeError):
+            QMessageBox.warning(self, "Backup unavailable", "This backup could not be read. Choose another backup.")
+            return
+        count = len(candidate.get("widget_positions", {}))
+        if QMessageBox.question(self, "Restore settings", f"Restore {name} with {count} widgets? Current settings will be backed up first.") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.parent.restore_config_backup(name)
+        except (OSError, ValueError, TypeError) as error:
+            QMessageBox.warning(self, "Restore failed", str(error))
+            return
+        QDialog.accept(self)
 
     def setup_appearance_tab(self):
         scroll = QScrollArea()
@@ -1203,6 +1208,13 @@ class SettingsDialog(DesignDialog):
         self.text_size_slider.setValue(int(self.config.get("text_scale_multiplier", 1.0) * 100))
         self.text_size_slider.valueChanged.connect(self.live_update_text_size)
         app_layout.addRow("Global Text Size:", self.text_size_slider)
+
+        self.hide_widget_outlines_check = QCheckBox("Hide widget outlines")
+        self.hide_widget_outlines_check.setObjectName("hide_widget_outlines_check")
+        self.hide_widget_outlines_check.setChecked(self.config.get("hide_widget_outlines", False))
+        self.hide_widget_outlines_check.setToolTip("Hide widget borders during normal display. Selection guides remain available in Edit layout.")
+        self.hide_widget_outlines_check.toggled.connect(self.live_update_widget_outlines)
+        app_layout.addRow(self.hide_widget_outlines_check)
         layout.addWidget(app_group)
 
         theme_group = QGroupBox("Themes")
@@ -1280,6 +1292,14 @@ class SettingsDialog(DesignDialog):
         self.remove_page_btn.clicked.connect(self.remove_selected_page)
         page_btn_row.addWidget(self.remove_page_btn)
         page_layout.addLayout(page_btn_row)
+        readable = QPushButton("Spread active page across readable pages")
+        readable.setToolTip("Restore natural widget sizes and place crowded widgets on additional pages. Undo is available in Edit layout.")
+        def spread_pages():
+            message = self.parent.spread_readable_pages()
+            self.refresh_page_manager()
+            QMessageBox.information(self, "Readable pages", message)
+        readable.clicked.connect(spread_pages)
+        page_layout.addWidget(readable)
         layout.addWidget(page_group)
 
         group_group = QGroupBox("Widget Groups")
@@ -1514,6 +1534,12 @@ class SettingsDialog(DesignDialog):
         scroll.setWidget(content)
         self.diagnostics_layout.addWidget(scroll)
 
+        release = QGroupBox(f"Version {APP_VERSION}")
+        release_layout = QVBoxLayout(release)
+        notes = QLabel("\n".join("• " + item for item in RELEASE_NOTES))
+        notes.setWordWrap(True)
+        release_layout.addWidget(notes)
+        layout.addWidget(release)
         diag_group = QGroupBox("Diagnostics")
         diag_layout = QVBoxLayout(diag_group)
         self.diag_label = QLabel()
@@ -1707,10 +1733,11 @@ class SettingsDialog(DesignDialog):
 
     def live_update_mirror_video(self, state):
         self.config["mirror_video"] = self.mirror_video_check.isChecked()
+        self.parent.refresh_background_effects()
 
     def live_update_background_rotation(self, index):
         self.config["video_rotation"] = int(index) % 4
-        self.parent.central_widget.update()
+        self.parent.refresh_background_effects()
 
     def live_update_fit_mode(self, text):
         self.config["background_fit_mode"] = text
@@ -1718,9 +1745,11 @@ class SettingsDialog(DesignDialog):
 
     def live_update_blur(self, value):
         self.config["background_blur"] = int(value)
+        self.parent.refresh_background_effects()
 
     def live_update_brightness(self, value):
         self.config["background_brightness"] = float(value)
+        self.parent.refresh_background_effects()
 
     def live_update_background_volume(self, value):
         self.config["background_volume"] = int(value)
@@ -1738,6 +1767,11 @@ class SettingsDialog(DesignDialog):
 
     def live_update_opacity(self, value):
         self.config["background_opacity"] = value / 100.0
+        self.parent.central_widget.update()
+
+    def live_update_widget_outlines(self, hidden):
+        self.config["hide_widget_outlines"] = bool(hidden)
+        self.parent.invalidate_text_overlay()
         self.parent.central_widget.update()
 
     def live_update_text_size(self, value):
@@ -2233,6 +2267,8 @@ class SettingsDialog(DesignDialog):
         left_layout.addWidget(active_label)
         self.widget_list = QListWidget()
         self.widget_list.setAccessibleName("Active widgets")
+        self.widget_list.setWordWrap(True)
+        self.widget_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.widget_list.currentItemChanged.connect(self.display_widget_settings)
         left_layout.addWidget(self.widget_list, 1)
         
@@ -2581,10 +2617,10 @@ class SettingsDialog(DesignDialog):
         preview.setObjectName("feed_color_preview")
 
         color_row = QHBoxLayout()
-        color_row.addWidget(color_mode)
         color_row.addWidget(color_button)
         color_row.addWidget(preview)
         layout.addWidget(QLabel("Calendar Color:"))
+        layout.addWidget(color_mode)
         layout.addLayout(color_row)
 
         remove_button = QPushButton("Remove Feed")
@@ -2767,6 +2803,20 @@ class SettingsDialog(DesignDialog):
         add_row("Widget Font Scale:", font_slider)
 
         layout_cfg = self.parent.get_widget_layout(new_widget_name)
+        minimum = QSpinBox(); minimum.setObjectName("minimum_text_size")
+        minimum.setRange(0, 36); minimum.setSpecialValueText("Automatic")
+        minimum.setSuffix(" pt"); minimum.setValue(int(settings.get("minimum_text_size", 0)))
+        minimum.valueChanged.connect(self.save_current_widget_ui_to_config)
+        add_row("Minimum text size before fitting:", minimum)
+        fixed = QCheckBox("Keep text in a fixed area (wrap long lines)")
+        fixed.setObjectName("layout_fixed_size"); fixed.setChecked(layout_cfg.get("fixed_size", False))
+        fixed.stateChanged.connect(self.save_current_widget_ui_to_config)
+        self.widget_settings_layout.addWidget(fixed)
+        for axis, label in (("width", "Area width (%)"), ("height", "Area height (%)")):
+            spin = QSpinBox(); spin.setObjectName("layout_" + axis)
+            spin.setRange(2, 100); spin.setValue(round(layout_cfg.get(axis, 0.18 if axis == "width" else 0.08) * 100))
+            spin.valueChanged.connect(self.save_current_widget_ui_to_config)
+            add_row(label, spin)
 
         anchor_combo = QComboBox(); anchor_combo.setObjectName("layout_anchor_combo")
         anchor_combo.addItems(["nw", "n", "ne", "w", "center", "e", "sw", "s", "se"])
@@ -2797,7 +2847,8 @@ class SettingsDialog(DesignDialog):
         group_entry = QLineEdit(); group_entry.setObjectName("layout_group_entry")
         group_entry.setText(layout_cfg.get("group", ""))
         group_entry.textChanged.connect(self.save_current_widget_ui_to_config)
-        add_row("Group:", group_entry)
+        group_entry.setToolTip("Widgets with the same group name move together on the current page. Locked widgets stay in place.")
+        add_row("Group (move together):", group_entry)
 
         vis_enabled = QCheckBox("Enable conditional visibility")
         vis_enabled.setObjectName("visibility_enabled_check")
@@ -2839,6 +2890,30 @@ class SettingsDialog(DesignDialog):
                 layout_controls_layout.addItem(item)
         layout_controls.hide()
 
+        refresh_button = QPushButton("Refresh now")
+        refresh_button.clicked.connect(lambda: self.refresh_selected_widget(new_widget_name))
+        self.widget_settings_layout.addWidget(refresh_button)
+        widget = self.parent.widget_manager.widgets.get(new_widget_name)
+        status_label = QLabel(widget.freshness_text() if widget else "Waiting for first update")
+        status_label.setWordWrap(True)
+        self.widget_settings_layout.addWidget(status_label)
+        status_timer = QTimer(status_label)
+        def update_status():
+            current = self.parent.widget_manager.widgets.get(new_widget_name)
+            if current:
+                status_label.setText("Refreshing…" if current.refresh_in_progress else current.freshness_text())
+        status_timer.timeout.connect(update_status)
+        status_timer.start(1000)
+        if widget_type in {"ical", "dailyagenda", "commute"}:
+            test_button = QPushButton("Test calendar")
+            test_button.clicked.connect(lambda: self.test_calendar(new_widget_name))
+            self.widget_settings_layout.addWidget(test_button)
+            preview_label = QLabel()
+            preview_label.setObjectName("calendar_preview_result")
+            preview_label.setWordWrap(True)
+            preview_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.widget_settings_layout.addWidget(preview_label)
+
         if widget_type == "time":
             combo = QComboBox(); combo.setObjectName("time_format_combo")
             combo.addItems(["24h", "12h"])
@@ -2860,8 +2935,9 @@ class SettingsDialog(DesignDialog):
             
         elif widget_type == "worldclock":
             combo = QComboBox(); combo.setObjectName("tz_combo")
+            combo.addItem("Use application timezone", "")
             combo.addItems(pytz.all_timezones)
-            combo.setCurrentText(settings.get("timezone", "UTC"))
+            combo.setCurrentText(settings.get("timezone") or "Use application timezone")
             combo.currentTextChanged.connect(self.save_current_widget_ui_to_config)
             add_row("Timezone:", combo)
             
@@ -2884,8 +2960,9 @@ class SettingsDialog(DesignDialog):
 
         elif widget_type == "ical":
             combo = QComboBox(); combo.setObjectName("tz_combo")
+            combo.addItem("Use application timezone", "")
             combo.addItems(pytz.all_timezones)
-            combo.setCurrentText(settings.get("timezone", "US/Central"))
+            combo.setCurrentText(settings.get("timezone") or "Use application timezone")
             combo.currentTextChanged.connect(self.save_current_widget_ui_to_config)
             add_row("Timezone:", combo)
 
@@ -2894,6 +2971,20 @@ class SettingsDialog(DesignDialog):
             combo.setCurrentText(settings.get("style", "Agenda"))
             combo.currentTextChanged.connect(self.save_current_widget_ui_to_config)
             add_row("Style:", combo)
+
+            height_spin = QSpinBox(); height_spin.setObjectName("calendar_height_percent")
+            height_spin.setRange(10, 100); height_spin.setSuffix("% of screen")
+            bounds = self.parent.get_widget_bbox(new_widget_name)
+            height_spin.setValue(round(100 * bounds.height() / max(1, self.parent.central_widget.height())) if bounds else 60)
+            height_spin.setEnabled(settings.get("style") == "Month Calendar")
+            combo.currentTextChanged.connect(lambda style: height_spin.setEnabled(style == "Month Calendar"))
+            def update_height(value):
+                self.parent.set_calendar_height(new_widget_name, value)
+                height_note.setText(self.parent.layout_feedback or "Drag the calendar corner straight down to make it taller without changing its width.")
+            height_spin.valueChanged.connect(update_height)
+            add_row("Calendar height:", height_spin)
+            height_note = QLabel("Drag the calendar corner straight down to make it taller without changing its width.")
+            height_note.setWordWrap(True); self.widget_settings_layout.addWidget(height_note)
 
             feeds_container = QWidget()
             feeds_container.setObjectName("ical_feeds_container")
@@ -2910,8 +3001,9 @@ class SettingsDialog(DesignDialog):
 
         elif widget_type == "commute":
             combo = QComboBox(); combo.setObjectName("tz_combo")
+            combo.addItem("Use application timezone", "")
             combo.addItems(pytz.all_timezones)
-            combo.setCurrentText(settings.get("timezone", "US/Central"))
+            combo.setCurrentText(settings.get("timezone") or "Use application timezone")
             combo.currentTextChanged.connect(self.save_current_widget_ui_to_config)
             add_row("Timezone:", combo)
 
@@ -2952,8 +3044,9 @@ class SettingsDialog(DesignDialog):
 
         elif widget_type == "dailyagenda":
             combo = QComboBox(); combo.setObjectName("tz_combo")
+            combo.addItem("Use application timezone", "")
             combo.addItems(pytz.all_timezones)
-            combo.setCurrentText(settings.get("timezone", "US/Central"))
+            combo.setCurrentText(settings.get("timezone") or "Use application timezone")
             combo.currentTextChanged.connect(self.save_current_widget_ui_to_config)
             add_row("Timezone:", combo)
 
@@ -3069,8 +3162,9 @@ class SettingsDialog(DesignDialog):
             self.widget_settings_layout.addLayout(sports_actions)
 
             combo = QComboBox(); combo.setObjectName("tz_combo")
+            combo.addItem("Use application timezone", "")
             combo.addItems(pytz.all_timezones)
-            combo.setCurrentText(settings.get("timezone", "UTC"))
+            combo.setCurrentText(settings.get("timezone") or "Use application timezone")
             combo.currentTextChanged.connect(self.save_current_widget_ui_to_config)
             add_row("Timezone:", combo)
             
@@ -3261,6 +3355,34 @@ class SettingsDialog(DesignDialog):
         for button in new_container.findChildren(QPushButton):
             button.setAutoDefault(False)
 
+    def refresh_selected_widget(self, name):
+        self.flush_pending_settings()
+        self.parent.refresh_widget(name)
+
+    def test_calendar(self, name):
+        self.flush_pending_settings()
+        label = self.widget_settings_area.findChild(QLabel, "calendar_preview_result")
+        label.setText("Checking calendars…")
+        snapshot = json.loads(json.dumps(self.config))
+        def worker():
+            try:
+                result = preview_calendar(snapshot, name)
+            except Exception:
+                result = {"events": [], "warning": "Could not read this calendar. Check its URL and timezone.", "timezone": ""}
+            try:
+                self.calendar_preview_ready.emit(name, result)
+            except RuntimeError:
+                pass  # Settings were closed while the request was running.
+        self.parent.widget_manager.executor.submit(worker)
+
+    def show_calendar_preview(self, name, result):
+        if self.widget_settings_area.property("current_widget") != name:
+            return
+        label = self.widget_settings_area.findChild(QLabel, "calendar_preview_result")
+        if label:
+            lines = result["events"] or ["No events in the next 30 days."]
+            label.setText("\n".join([result["timezone"], *lines, result["warning"]]).strip())
+
     def save_current_widget_ui_to_config(self, *args): # Modified to accept *args
         widget_name = self.widget_settings_area.property("current_widget")
         if not widget_name:
@@ -3276,6 +3398,20 @@ class SettingsDialog(DesignDialog):
         layout = self.parent.get_widget_layout(widget_name)
 
         # Common settings
+        minimum = self.widget_settings_area.findChild(QSpinBox, "minimum_text_size")
+        if minimum:
+            settings["minimum_text_size"] = minimum.value()
+        fixed = self.widget_settings_area.findChild(QCheckBox, "layout_fixed_size")
+        if fixed:
+            changed = layout.get("fixed_size", False) != fixed.isChecked()
+            layout["fixed_size"] = fixed.isChecked()
+            if changed:
+                layout["fit_scale_x"] = layout["fit_scale_y"] = 1.0
+            if fixed.isChecked():
+                for axis in ("width", "height"):
+                    spin = self.widget_settings_area.findChild(QSpinBox, "layout_" + axis)
+                    if spin:
+                        layout[axis] = spin.value() / 100
         slider = self.widget_settings_area.findChild(QSlider, "font_size_slider")
         if slider:
              settings["font_scale"] = slider.value() / 100.0
@@ -3318,7 +3454,7 @@ class SettingsDialog(DesignDialog):
             if combo: settings["format"] = combo.currentText()
         elif widget_type == "worldclock":
             combo = self.widget_settings_area.findChild(QComboBox, "tz_combo")
-            if combo: settings["timezone"] = combo.currentText()
+            if combo: settings["timezone"] = "" if combo.currentData() == "" else combo.currentText()
             entry = self.widget_settings_area.findChild(QLineEdit, "display_name_entry")
             if entry: settings["display_name"] = entry.text()
         elif widget_type == "weatherforecast":
@@ -3328,7 +3464,7 @@ class SettingsDialog(DesignDialog):
             if combo: settings["style"] = combo.currentText()
         elif widget_type == "ical":
             combo = self.widget_settings_area.findChild(QComboBox, "tz_combo")
-            if combo: settings["timezone"] = combo.currentText()
+            if combo: settings["timezone"] = "" if combo.currentData() == "" else combo.currentText()
             combo = self.widget_settings_area.findChild(QComboBox, "ical_style_combo")
             if combo: settings["style"] = combo.currentText()
             feeds_container = self.widget_settings_area.findChild(QWidget, "ical_feeds_container")
@@ -3360,7 +3496,7 @@ class SettingsDialog(DesignDialog):
                 except ValueError: pass
         elif widget_type == "commute":
             combo = self.widget_settings_area.findChild(QComboBox, "tz_combo")
-            if combo: settings["timezone"] = combo.currentText()
+            if combo: settings["timezone"] = "" if combo.currentData() == "" else combo.currentText()
             list_widget = self.widget_settings_area.findChild(QListWidget, "url_list")
             if list_widget:
                 settings["urls"] = [list_widget.item(i).text() for i in range(list_widget.count())]
@@ -3378,7 +3514,7 @@ class SettingsDialog(DesignDialog):
                 except ValueError: pass
         elif widget_type == "dailyagenda":
             combo = self.widget_settings_area.findChild(QComboBox, "tz_combo")
-            if combo: settings["timezone"] = combo.currentText()
+            if combo: settings["timezone"] = "" if combo.currentData() == "" else combo.currentText()
             list_widget = self.widget_settings_area.findChild(QListWidget, "url_list")
             if list_widget:
                 settings["urls"] = [list_widget.item(i).text() for i in range(list_widget.count())]
@@ -3420,7 +3556,7 @@ class SettingsDialog(DesignDialog):
                         configs.append({"league": league.upper(), "teams": teams})
                 settings["configs"] = configs
             combo = self.widget_settings_area.findChild(QComboBox, "tz_combo")
-            if combo: settings["timezone"] = combo.currentText()
+            if combo: settings["timezone"] = "" if combo.currentData() == "" else combo.currentText()
             combo = self.widget_settings_area.findChild(QComboBox, "style_combo")
             if combo: settings["style"] = combo.currentText()
             slider = self.widget_settings_area.findChild(QSlider, "ticker_speed_slider")
@@ -3559,6 +3695,8 @@ class MagicMirrorApp(QMainWindow):
     widget_text_update_requested = Signal(str, str, bool)
     widget_instance_text_update_requested = Signal(object, str, bool)
     ui_call_requested = Signal(object)
+    background_image_ready = Signal(int, object, str, float)
+    background_source_ready = Signal(int, object, str)
 
     def __init__(self):
         super().__init__()
@@ -3570,6 +3708,9 @@ class MagicMirrorApp(QMainWindow):
         self.undo_stack = []
         self.redo_stack = []
         self.alignment_guides = []
+        self.selected_widgets = set()
+        self.layout_feedback = ""
+        self.layout_blocked = False
         self.error_message = ""
         self.config_mutex = QMutex()
         self.web_server = None
@@ -3578,8 +3719,14 @@ class MagicMirrorApp(QMainWindow):
         self.source_fps = 0.0
         self.media_backend = None
         self.media_backend_name = "none"
+        self.background_processing_ms = 0.0
+        self._last_background_image_key = None
+        self.background_image_ready.connect(self.apply_background_image, Qt.ConnectionType.QueuedConnection)
+        self.background_source_ready.connect(self.apply_background_source, Qt.ConnectionType.QueuedConnection)
+        self.frame_pipeline = FramePipeline(self.background_image_ready.emit, self.background_source_ready.emit)
         self.current_scene_name = ""
         self._last_config_backup_time = 0.0
+        self.recovery_notice = ""
         self.remote_config_update_requested.connect(self.apply_remote_config, Qt.ConnectionType.QueuedConnection)
         self.remote_config_replace_requested.connect(self.replace_remote_config, Qt.ConnectionType.QueuedConnection)
         self.widget_text_update_requested.connect(self.apply_widget_text_update, Qt.ConnectionType.QueuedConnection)
@@ -3867,11 +4014,23 @@ class MagicMirrorApp(QMainWindow):
         self.save_config()
         return True
 
+    def refresh_widget(self, widget_name):
+        widget = self.widget_manager.widgets.get(widget_name)
+        if not widget:
+            raise ValueError("Widget no longer exists")
+        return "Refreshing…" if widget.refresh_now(self) else "An update is already in progress."
+
     def get_widget_status(self, widget_name):
         issue = self.get_widget_setup_issue(widget_name)
         if issue:
             return issue
         widget = self.widget_manager.widgets.get(widget_name) if getattr(self, "widget_manager", None) else None
+        if widget and getattr(widget, "refresh_in_progress", False):
+            return "Refreshing…"
+        if widget and getattr(widget, "calendar_warning", ""):
+            return widget.calendar_warning
+        if widget and getattr(widget, "showing_cached", False):
+            return widget.freshness_text()
         if widget and getattr(widget, "last_error", ""):
             return "Last refresh failed"
         if not self.widget_is_visible(widget_name):
@@ -3884,8 +4043,8 @@ class MagicMirrorApp(QMainWindow):
         needed = WIDGET_REGISTRY.get(widget_type, {}).get("required_settings", [])
         for key in needed:
             value = settings.get(key)
-            if widget_type == "ical" and key == "feeds":
-                value = settings.get("feeds") or settings.get("urls")
+            if widget_type in {"ical", "dailyagenda", "commute"} and key in {"feeds", "urls"}:
+                value = collect_ical_feeds(self.config, widget_name)
             if widget_type == "photomemories" and key == "folder":
                 if settings.get("source_mode", "folder") == "single":
                     value = settings.get("single_file")
@@ -4104,6 +4263,8 @@ class MagicMirrorApp(QMainWindow):
         self.redo_stack.clear()
 
     def undo_layout_change(self):
+        if self.cancel_widget_resize():
+            return
         if not self.undo_stack:
             return
         current = self.get_layout_snapshot()
@@ -4114,6 +4275,8 @@ class MagicMirrorApp(QMainWindow):
         self.save_config()
 
     def redo_layout_change(self):
+        if self.cancel_widget_resize():
+            return
         if not self.redo_stack:
             return
         current = self.get_layout_snapshot()
@@ -4125,11 +4288,12 @@ class MagicMirrorApp(QMainWindow):
 
     def get_layout_snapshot(self):
         return json.loads(json.dumps({key: self.config.get(key, {})
-                                     for key in ("widget_positions", "widget_settings")}))
+                                     for key in ("widget_positions", "widget_settings", "layout_pages", "active_page")}))
 
     @staticmethod
     def get_default_config():
         return {
+            "timezone": "US/Central",
             "camera_index": 0,
             "background_mode": "None",
             "background_file": "",
@@ -4165,6 +4329,7 @@ class MagicMirrorApp(QMainWindow):
             "low_power_mode": False,
             "prefer_gpu_acceleration": False,
             "sharp_text_mode": False,
+            "hide_widget_outlines": False,
             "snap_to_grid": True,
             "grid_size": 0.01,
             "onboarding_completed": False,
@@ -4192,6 +4357,14 @@ class MagicMirrorApp(QMainWindow):
         if not isinstance(config.get("layout_pages"), list):
             raise ValueError("layout_pages must be a list")
 
+        config["timezone"] = str(config.get("timezone") or "US/Central")
+        if config["timezone"] not in pytz.all_timezones_set:
+            raise ValueError("Choose a valid application timezone")
+        for settings in config["widget_settings"].values():
+            if isinstance(settings, dict) and settings.get("timezone") not in (None, "", "local"):
+                if settings["timezone"] not in pytz.all_timezones_set:
+                    raise ValueError("Choose a valid widget timezone")
+
         config["camera_index"] = max(0, int(config.get("camera_index", 0) or 0))
         config["video_rotation"] = int(config.get("video_rotation", 0) or 0) % 4
         config["background_mode"] = str(config.get("background_mode") or "Camera")
@@ -4201,7 +4374,7 @@ class MagicMirrorApp(QMainWindow):
         config["background_fit_mode"] = "fit" if config.get("background_fit_mode") == "fit" else "fill"
         config["youtube_quality"] = str(config.get("youtube_quality") or "Best Available")
         config["background_blur"] = max(0, min(80, int(float(config.get("background_blur", 0) or 0))))
-        config["background_brightness"] = max(0.0, min(3.0, float(config.get("background_brightness", 1.0) or 1.0)))
+        config["background_brightness"] = max(0.0, min(3.0, float(config.get("background_brightness", 1.0))))
         config["background_volume"] = max(0, min(100, int(float(config.get("background_volume", 0) or 0))))
         config["remote_audio"] = normalize_remote_audio_config(config.get("remote_audio"))
         config["text_scale_multiplier"] = max(0.4, min(3.0, float(config.get("text_scale_multiplier", 1.0) or 1.0)))
@@ -4212,7 +4385,7 @@ class MagicMirrorApp(QMainWindow):
         config["background_crop_x"] = max(0.0, min(1.0, float(config.get("background_crop_x", 0.5) or 0.5)))
         config["background_crop_y"] = max(0.0, min(1.0, float(config.get("background_crop_y", 0.5) or 0.5)))
 
-        for bool_key in ("mirror_video", "fullscreen", "web_server_enabled", "low_power_mode", "snap_to_grid", "auto_relaunch_on_crash", "onboarding_completed"):
+        for bool_key in ("mirror_video", "fullscreen", "web_server_enabled", "low_power_mode", "snap_to_grid", "auto_relaunch_on_crash", "onboarding_completed", "hide_widget_outlines"):
             config[bool_key] = bool(config.get(bool_key))
         for bool_key in ("config_backups_enabled", "scene_schedule_enabled"):
             config[bool_key] = bool(config.get(bool_key))
@@ -4237,12 +4410,16 @@ class MagicMirrorApp(QMainWindow):
             if not isinstance(name, str) or not name.strip() or not isinstance(layout, dict):
                 continue
             item = dict(layout)
-            item["x"] = max(0.0, min(1.0, float(item.get("x", 0.5) or 0.5)))
-            item["y"] = max(0.0, min(1.0, float(item.get("y", 0.5) or 0.5)))
+            item["x"] = max(0.0, min(1.0, float(item.get("x", 0.5))))
+            item["y"] = max(0.0, min(1.0, float(item.get("y", 0.5))))
             item["width"] = max(0.02, min(1.0, float(item.get("width", 0.18) or 0.18)))
             item["height"] = max(0.02, min(1.0, float(item.get("height", 0.08) or 0.08)))
+            for axis in ("x", "y"):
+                key = f"fit_scale_{axis}"
+                item[key] = max(0.001, min(4.0, float(item.get(key, 1.0) or 1.0)))
             item["z"] = int(float(item.get("z", 0) or 0))
             item["locked"] = bool(item.get("locked"))
+            item["fixed_size"] = bool(item.get("fixed_size", False))
             item["anchor"] = item.get("anchor") if item.get("anchor") in {"nw", "n", "ne", "w", "center", "e", "sw", "s", "se"} else "nw"
             item["page"] = str(item.get("page") or "default")
             item["group"] = str(item.get("group") or "")
@@ -4281,63 +4458,44 @@ class MagicMirrorApp(QMainWindow):
         config["scene_schedule"] = normalized_rules
         return config
 
+    def config_store(self):
+        return ConfigStore(CONFIG_FILE, self.normalized_config)
+
     def _config_backups_dir(self):
-        return os.path.join(os.path.dirname(os.path.abspath(CONFIG_FILE)), "config_backups")
+        return str(self.config_store().backup_dir)
 
     def list_config_backups(self):
-        backups_dir = self._config_backups_dir()
-        if not os.path.isdir(backups_dir):
-            return []
-        return sorted(
-            [name for name in os.listdir(backups_dir) if name.lower().endswith(".json")],
-            reverse=True,
-        )
+        return self.config_store().list_backups()
 
     def create_config_backup(self, force=False):
-        if not self.config.get("config_backups_enabled", True) or not os.path.exists(CONFIG_FILE):
+        if not self.config.get("config_backups_enabled", True) and not force:
             return None
         now = time.time()
         if not force and now - self._last_config_backup_time < 60:
             return None
-        backups_dir = self._config_backups_dir()
-        os.makedirs(backups_dir, exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup_path = os.path.join(backups_dir, f"config.{timestamp}.json")
         try:
-            shutil.copy2(CONFIG_FILE, backup_path)
+            result = self.config_store().backup(MAX_CONFIG_BACKUPS)
             self._last_config_backup_time = now
-            backups = self.list_config_backups()
-            for old_name in backups[MAX_CONFIG_BACKUPS:]:
-                try:
-                    os.remove(os.path.join(backups_dir, old_name))
-                except OSError:
-                    pass
-            return backup_path
-        except OSError as e:
-            print(f"Config backup failed: {e}")
+            return result
+        except (OSError, ValueError, TypeError):
             return None
 
+    def restore_config_backup(self, name):
+        restored = self.config_store().read_backup(name)
+        store = self.config_store()
+        # Complete the backup and atomic write before changing the live display.
+        store.backup(MAX_CONFIG_BACKUPS)
+        store.save(restored)
+        self.replace_remote_config(restored)
+        self.recovery_notice = f"Restored settings from {name}."
+        return self.recovery_notice
+
     def load_config(self):
-        default_config = self.get_default_config()
-        if not os.path.exists(CONFIG_FILE):
-            self.config = default_config
-        else:
-            try:
-                with open(CONFIG_FILE, "r") as f:
-                    self.config = self.normalized_config(json.load(f))
-            except (json.JSONDecodeError, IOError, ValueError):
-                self.config = default_config
-        try:
-            current_grid = float(self.config.get("grid_size", 0.01))
-        except (TypeError, ValueError):
-            current_grid = 0.01
-        # keep snapping fine-grained by default
-        if current_grid > 0.01:
-            self.config["grid_size"] = 0.01
+        self.config, self.recovery_notice = self.config_store().load(self.get_default_config())
         self.config["prefer_gpu_acceleration"] = False
         self.config["sharp_text_mode"] = False
         self.migrate_config_schema()
-        self.save_config()
+        self.save_config(create_backup=not bool(self.recovery_notice))
 
     def migrate_config_schema(self):
         self.config = self.normalized_config(self.config)
@@ -4528,157 +4686,124 @@ class MagicMirrorApp(QMainWindow):
 
     def save_config(self, create_backup=True):
         with QMutexLocker(self.config_mutex):
-            tmp_path = None
             try:
-                config_dir = os.path.dirname(os.path.abspath(CONFIG_FILE)) or "."
+                self.migrate_config_schema()
                 if create_backup:
                     self.create_config_backup()
-                with tempfile.NamedTemporaryFile(
-                    mode="w",
-                    encoding="utf-8",
-                    dir=config_dir,
-                    prefix="config.",
-                    suffix=".tmp",
-                    delete=False
-                ) as tmp:
-                    tmp_path = tmp.name
-                    json.dump(self.config, tmp, indent=4)
-                    tmp.flush()
-                    os.fsync(tmp.fileno())
-                os.replace(tmp_path, CONFIG_FILE)
-            except IOError as e:
-                print(f"Error saving config: {e}")
-            except OSError as e:
-                print(f"Error saving config: {e}")
-            finally:
-                if tmp_path and os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
+                self.config_store().save(self.config)
+            except OSError as error:
+                self.error_message = "Settings could not be saved. Check the settings folder."
+                print(f"Error saving config: {type(error).__name__}")
 
     def setup_camera(self):
-        mode = self.config.get("background_mode", "Camera")
-        had_error = False
-        self.source_fps = 0.0
-        if hasattr(self, "timer") and self.timer:
+        mode = self.config.get("background_mode", "None")
+        self.frame_pipeline.invalidate()
+        self._last_background_image_key = None
+        if getattr(self, "timer", None):
             self.timer.stop()
-        if self.media_backend is not None:
-            self.media_backend.stop()
-        self.media_backend = None
-        self.media_backend_name = "none"
-        self.cap = None
-        self.static_image = None
-
+        old = self.media_backend
+        if isinstance(old, OpenCvMediaBackend):
+            self.frame_pipeline.retire(old)
+        elif old:
+            old.stop()
+        self.media_backend, self.cap, self.static_image = None, None, None
+        self.media_backend_name, self.source_fps = "none", 0.0
+        self.central_widget.set_pixmap(QPixmap())
+        self.clear_error_message()
         if mode == "None":
-            self.central_widget.set_pixmap(QPixmap())
-            self.clear_error_message()
-            self.central_widget.update()
             return
-
-        if mode == "Camera":
-            index = self.config.get("camera_index", 0)
-            backend = OpenCvMediaBackend(index, "camera")
-            if not backend.start():
-                self.show_error(f"Could not open Camera {index}")
-                had_error = True
-            else:
-                self.media_backend = backend
-                self.cap = backend.cap
-                self.media_backend_name = backend.backend_name
-                self.source_fps = backend.get_fps()
-                self.configure_capture()
-        
-        elif mode == "Video":
+        if mode == "Image":
             path = self.config.get("background_file", "")
-            if os.path.exists(path):
-                backend = None
-                if QMediaPlayer and QVideoSink:
-                    backend = QtVideoMediaBackend(path, self.config.get("background_volume", 0))
-                    if not backend.start():
-                        backend = None
-                if backend is None:
-                    backend = OpenCvMediaBackend(path, "video")
-                    if not backend.start():
-                        self.show_error(f"Could not open video: {path}")
-                        had_error = True
-                    else:
-                        self.cap = backend.cap
-                if not had_error:
-                    self.media_backend = backend
-                    self.media_backend_name = backend.backend_name
-                    self.source_fps = backend.get_fps()
-                    if isinstance(backend, OpenCvMediaBackend):
-                        self.configure_capture()
+            self.static_image = cv2.imread(path) if path and os.path.isfile(path) else None
+            if self.static_image is None:
+                self.show_error("Could not load the background image.")
+            else:
+                self.start_background_timer()
+                self.update_camera_feed()
+            return
+        if mode == "Video" and QMediaPlayer and QVideoSink:
+            path = self.config.get("background_file", "")
+            if not os.path.isfile(path):
+                self.show_error("The background video file could not be found.")
+                return
+            backend = QtVideoMediaBackend(path, self.config.get("background_volume", 0))
+            if backend.start():
+                self.apply_background_source(self.frame_pipeline.generation, backend, "")
+                return
+        config = json.loads(json.dumps(self.config))
+        def open_source():
+            if mode == "YouTube":
+                import yt_dlp
+                options = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 10}
+                with yt_dlp.YoutubeDL(options) as downloader:
+                    info = downloader.extract_info(config.get("background_file", ""), download=False)
+                sources = self.get_preferred_youtube_stream_urls(info)
+            else:
+                sources = [config.get("camera_index", 0) if mode == "Camera" else config.get("background_file", "")]
+            for source in sources:
+                backend = OpenCvMediaBackend(source, {"Camera": "camera", "Video": "video", "YouTube": "youtube"}[mode])
+                if backend.start():
+                    return backend
+            return None
+        self.frame_pipeline.open_source(open_source)
+
+    def start_background_timer(self):
+        if not getattr(self, "timer", None):
+            self.timer = QTimer(self)
+            self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+            self.timer.timeout.connect(self.update_camera_feed)
+        self.timer.start(max(1, int(1000 / self.get_target_render_fps())))
+
+    def apply_background_source(self, generation, backend, error):
+        if generation != self.frame_pipeline.generation or self.frame_pipeline.closed:
+            if backend:
+                if isinstance(backend, OpenCvMediaBackend) and not self.frame_pipeline.closed:
+                    self.frame_pipeline.retire(backend)
                 else:
-                    pass
-            else:
-                self.show_error(f"Video file not found: {path}")
-                had_error = True
+                    backend.stop()
+            return
+        if error or backend is None:
+            self.show_error(error or "Could not open the background.")
+            return
+        self.media_backend = backend
+        self.media_backend_name = backend.backend_name
+        self.source_fps = backend.get_fps() if hasattr(backend, "get_fps") else 0.0
+        self.start_background_timer()
 
-        elif mode == "Image":
-            path = self.config.get("background_file", "")
-            if os.path.exists(path):
-                self.static_image = cv2.imread(path)
-                if self.static_image is None:
-                    self.show_error(f"Could not load image: {path}")
-                    had_error = True
+    def apply_background_image(self, generation, image, error, elapsed_ms):
+        if generation != self.frame_pipeline.generation or self.frame_pipeline.closed:
+            return
+        self.background_processing_ms = elapsed_ms
+        if image is not None:
+            self.central_widget.set_pixmap(QPixmap.fromImage(image))
+            if getattr(self, "_background_error", "") == getattr(self, "error_message", ""):
+                self.error_message = ""
+            self._background_error = ""
+        elif error:
+            self._background_error = error
+            self.show_error(error)
+            if self.config.get("background_mode") == "YouTube" and time.monotonic() - getattr(self, "_last_background_retry", 0) > 15:
+                self._last_background_retry = time.monotonic()
+                self.restart_camera()
+        if self.config.get("background_mode") == "Image" and not error:
+            cache = self.frame_pipeline.static_cache
+            if cache and cache[0][1] == effect_settings(self.config):
+                self.timer.stop()
             else:
-                self.show_error(f"Image file not found: {path}")
-                had_error = True
-        
-        elif mode == "YouTube":
-            url = self.config.get("background_file", "")
-            if url:
-                try:
-                    import yt_dlp
-                    ydl_opts = {
-                        "quiet": True,
-                        "no_warnings": True,
-                        "noplaylist": True,
-                    }
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(url, download=False)
-                        stream_urls = self.get_preferred_youtube_stream_urls(info)
-                        for video_url in stream_urls:
-                            backend = OpenCvMediaBackend(video_url, "youtube")
-                            if backend.start():
-                                self.media_backend = backend
-                                self.cap = backend.cap
-                                self.media_backend_name = backend.backend_name
-                                self.source_fps = backend.get_fps()
-                                self.configure_capture()
-                                break
-                        if not self.media_backend or not self.media_backend.is_open():
-                            self.show_error("Could not open YouTube stream")
-                            had_error = True
-                except ImportError:
-                    self.show_error("yt_dlp not installed. Run: pip install yt_dlp")
-                    had_error = True
-                except Exception as e:
-                    self.show_error(f"YouTube Error: {e}")
-                    had_error = True
-            else:
-                self.show_error("No YouTube URL provided")
-                had_error = True
+                self.start_background_timer()
 
-        if mode == "Image" and not had_error:
-            self.update_camera_feed()
-        elif self.is_dynamic_background() and self.media_backend is not None and not had_error:
-            if not hasattr(self, "timer") or self.timer is None:
-                self.timer = QTimer(self)
-                self.timer.timeout.connect(self.update_camera_feed)
-            fps = self.get_target_render_fps()
-            self.timer.start(max(1, int(1000 / fps)))
-            
-        if not had_error:
-            self.clear_error_message()
+    def refresh_background_effects(self):
+        if self.config.get("background_mode") == "Image":
+            self.start_background_timer()
+        self.update_camera_feed()
+        self.central_widget.update()
 
     def restart_camera(self):
         self.setup_camera()
 
     def rotate_video(self):
         self.config["video_rotation"] = (self.config.get("video_rotation", 0) + 1) % 4
+        self.refresh_background_effects()
 
     def set_fullscreen(self, fullscreen):
         if fullscreen:
@@ -4701,6 +4826,23 @@ class MagicMirrorApp(QMainWindow):
         self.edit_button.setStyleSheet(OVERLAY_BUTTON_QSS)
         self.edit_button.setMinimumSize(124, 42)
         self.edit_button.adjustSize()
+        self.arrange_button = QPushButton("Arrange selection", self)
+        self.arrange_button.setStyleSheet(OVERLAY_BUTTON_QSS)
+        self.arrange_button.setMinimumHeight(42)
+        menu = QMenu(self.arrange_button)
+        menu.addAction("Select visible widgets", self.select_visible_widgets)
+        menu.addAction("Clear selection", lambda: self.select_visible_widgets(clear=True))
+        menu.addSeparator()
+        for label, operation in (("Align left", "left"), ("Align centers", "center"), ("Align right", "right"),
+                                 ("Align top", "top"), ("Align middles", "middle"), ("Align bottom", "bottom"),
+                                 ("Space horizontally", "space_x"), ("Space vertically", "space_y")):
+            menu.addAction(label, lambda checked=False, op=operation: self.arrange_selected_widgets(op))
+        menu.addSeparator()
+        menu.addAction("Spread across readable pages", self.spread_readable_pages)
+        menu.addAction("Undo", self.undo_layout_change)
+        menu.addAction("Redo", self.redo_layout_change)
+        self.arrange_button.setMenu(menu)
+        self.arrange_button.adjustSize()
         self.overlay_hide_timer = QTimer(self)
         self.overlay_hide_timer.setSingleShot(True)
         self.overlay_hide_timer.timeout.connect(self.hide_overlay_controls)
@@ -4735,84 +4877,32 @@ class MagicMirrorApp(QMainWindow):
         x = max(margin, self.width() - total_width - margin)
         self.edit_button.move(x, margin)
         self.settings_button.move(x + self.edit_button.width() + gap, margin)
+        if hasattr(self, "arrange_button"):
+            self.arrange_button.move(margin, margin)
+            self.arrange_button.setVisible(self.edit_mode)
+            self.arrange_button.raise_()
         self.edit_button.setText("Done" if self.edit_mode else "Edit layout")
         self.edit_button.setStyleSheet(OVERLAY_BUTTON_ACTIVE_QSS if self.edit_mode else OVERLAY_BUTTON_QSS)
         self.show_overlay_controls()
 
     def update_camera_feed(self):
-        mode = self.config.get("background_mode", "Camera")
-        
-        frame = None
-        
-        if mode == "None":
-            self.central_widget.update()
-            return
-
-        if mode == "Image":
-            if self.static_image is not None:
-                frame = self.static_image.copy()
-        
-        elif mode in ["Camera", "Video", "YouTube"]:
-            if self.media_backend and self.media_backend.is_open():
-                if self.media_backend_name == "qt":
-                    pixmap = self.media_backend.get_pixmap()
-                    if not pixmap.isNull():
-                        self.central_widget.set_pixmap(pixmap)
-                    else:
-                        self.central_widget.update()
+        mode = self.config.get("background_mode", "None")
+        settings = effect_settings(self.config)
+        if mode == "Image" and self.static_image is not None:
+            self.frame_pipeline.request(settings, image=self.static_image, static=True)
+        elif self.media_backend is not None:
+            if self.media_backend_name == "qt":
+                image = self.media_backend.get_image()
+                if image.isNull():
                     return
-                if mode == "YouTube" and self.source_fps > self.get_target_render_fps():
-                    extra_grabs = min(4, int(self.source_fps // max(1, self.get_target_render_fps())))
-                    for _ in range(extra_grabs):
-                        if not self.cap or not self.cap.grab():
-                            break
-                frame = self.media_backend.get_frame()
-                if frame is None:
-                    if mode in ["Video", "YouTube"]:
-                        # Loop video
-                        if self.cap:
-                            self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                        frame = self.media_backend.get_frame()
-                        
-                        # If still no frame (e.g. YouTube stream ended and seek failed), try re-opening
-                        if frame is None and mode == "YouTube":
-                             if self.cap:
-                                 self.cap.release()
-                             self.setup_camera()
-                             if self.media_backend and self.media_backend.is_open():
-                                 frame = self.media_backend.get_frame()
-                
-                if frame is None:
-                    # Failed to read
-                    self.central_widget.update()
+                key = (image.cacheKey(), settings)
+                if key == self._last_background_image_key:
                     return
+                future = self.frame_pipeline.request(settings, image=image)
+                if future is not None:
+                    self._last_background_image_key = key
             else:
-                self.central_widget.update()
-                return
-
-        if frame is not None:
-            # Apply mirror/rotation
-            if self.config.get("mirror_video", False):
-                frame = cv2.flip(frame, 1)
-            rot = self.config.get("video_rotation", 0)
-            if rot != 0:
-                frame = cv2.rotate(frame, [cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_180, cv2.ROTATE_90_COUNTERCLOCKWISE][rot - 1])
-            brightness = float(self.config.get("background_brightness", 1.0) or 1.0)
-            if abs(brightness - 1.0) > 0.01:
-                frame = cv2.convertScaleAbs(frame, alpha=max(0.1, brightness), beta=0)
-            blur = int(self.config.get("background_blur", 0) or 0)
-            if blur > 0:
-                kernel = max(1, blur)
-                if kernel % 2 == 0:
-                    kernel += 1
-                frame = cv2.GaussianBlur(frame, (kernel, kernel), 0)
-
-            h, w, ch = frame.shape
-            q_img = QImage(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).data, w, h, ch * w, QImage.Format.Format_RGB888)
-            pixmap = QPixmap.fromImage(q_img)
-            self.central_widget.set_pixmap(pixmap)
-        else:
-            self.central_widget.update()
+                self.frame_pipeline.request(settings, backend=self.media_backend)
 
     def update_tickers(self):
         needs_update = False
@@ -4841,7 +4931,7 @@ class MagicMirrorApp(QMainWindow):
             self.widget_delete_hitboxes = {}
             self.widget_resize_hitboxes = {}
             self.add_widget_button_rect = None
-            self.widget_manager.draw_all(painter, self)
+            displayed_rects = self.widget_manager.draw_all(painter, self)
             if self.edit_mode:
                 painter.save()
                 edit_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont)
@@ -4861,13 +4951,12 @@ class MagicMirrorApp(QMainWindow):
                         y = int(guide["value"])
                         painter.drawLine(0, y, self.central_widget.width(), y)
 
-                for name in self.get_sorted_widget_names():
-                    if not self.widget_is_visible(name):
-                        continue
-                    bbox = self.get_widget_bbox(name)
+                for name, bbox in displayed_rects.items():
                     if bbox:
                         delete_rect, resize_rect = self.get_widget_edit_controls(bbox)
-                        painter.setPen(QPen(accent, 1))
+                        selected = name in self.selected_widgets
+                        outline = QColor(255, 130, 95) if selected and self.layout_blocked else accent
+                        painter.setPen(QPen(outline, 3 if selected else 1))
                         painter.setBrush(QBrush(accent_fill))
                         painter.drawRoundedRect(bbox, 6, 6)
                         layout = self.get_widget_layout(name)
@@ -4914,6 +5003,14 @@ class MagicMirrorApp(QMainWindow):
                 painter.drawEllipse(plus_rect)
                 painter.setPen(QColor(255, 255, 255))
                 painter.drawText(plus_rect, Qt.AlignmentFlag.AlignCenter, "+")
+                hint = self.layout_feedback or (
+                    f"{len(self.selected_widgets)} selected · Drag any selected widget to move them together · Ctrl+click to change selection"
+                    if len(self.selected_widgets) > 1 else
+                    "Ctrl+click to select several, then drag to move together · Arrow keys nudge · Click empty space to clear")
+                hint_rect = QRect(20, self.central_widget.height() - 44, max(1, self.central_widget.width() - 40), 30)
+                painter.fillRect(hint_rect, label_bg)
+                painter.setPen(QColor(255, 160, 120) if self.layout_blocked else label_text)
+                painter.drawText(hint_rect.adjusted(8, 0, -8, 0), Qt.AlignmentFlag.AlignVCenter, hint)
                 painter.restore()
 
     def get_widget_edit_controls(self, bbox):
@@ -4926,7 +5023,7 @@ class MagicMirrorApp(QMainWindow):
         delete_rect = QRect(x, delete_y, size, size)
         resize_rect = QRect(x, resize_y, size, size)
         if delete_rect.adjusted(-gap, -gap, gap, gap).intersects(resize_rect):
-            resize_rect.moveLeft(x - size - gap if x >= size + gap else x + size + gap)
+            delete_rect.moveLeft(x - size - gap if x >= size + gap else x + size + gap)
         return delete_rect, resize_rect
 
     def is_edit_resizable_widget(self, widget_name):
@@ -4949,35 +5046,34 @@ class MagicMirrorApp(QMainWindow):
         settings = self.config.setdefault("widget_settings", {}).setdefault(widget_name, {})
         widget_type = widget_name.split("_")[0]
         if widget_type == "photomemories":
+            # Resizing changes only geometry; keep the currently selected photo.
             settings["image_scale"] = max(0.1, min(1.0, float(value)))
-            widget = self.widget_manager.widgets.get(widget_name)
-            if widget and hasattr(widget, "_update_text"):
-                try:
-                    widget._update_text()
-                except Exception as e:
-                    print(f"Photo widget resize update error: {e}")
             return
         settings["font_scale"] = max(0.5, min(3.0, float(value)))
 
     @staticmethod
     def _get_top_left_for_anchor(anchor, anchor_point, width, height):
         x, y = anchor_point
-        if "e" in anchor:
+        if anchor in ("ne", "e", "se"):
             x -= width
-        elif "w" not in anchor:
+        elif anchor not in ("nw", "w", "sw"):
             x -= width / 2
-        if "s" in anchor:
+        if anchor in ("sw", "s", "se"):
             y -= height
-        elif "n" not in anchor:
+        elif anchor not in ("nw", "n", "ne"):
             y -= height / 2
         return x, y
 
-    def get_ical_month_layout(self, widget_name, calendar_data=None):
+    def get_ical_month_layout(self, widget_name, calendar_data=None, target_size=None):
         settings = self.config.get("widget_settings", {}).get(widget_name, {})
         font_scale = float(settings.get("font_scale", 1.0))
         layout_cfg = self.get_widget_layout(widget_name)
         font_scale *= max(0.5, float(layout_cfg.get("width", 0.18)) / 0.18)
         scale_multiplier = self.config.get("text_scale_multiplier", 1.0)
+        natural_cell_w = max(120, int(self.central_widget.width() * 0.12 * font_scale))
+        if target_size is not None:
+            # Width determines text size; extra height belongs to the day rows.
+            font_scale *= target_size.width() / max(1, natural_cell_w * 7 + 20)
 
         title_font = QFont(self.config.get("font_family", "Helvetica"))
         title_font.setPointSizeF(11 * scale_multiplier * font_scale)
@@ -5006,7 +5102,7 @@ class MagicMirrorApp(QMainWindow):
         dow_h = header_metrics.height() + 10
 
         if not calendar_data:
-            today = datetime.now()
+            today = datetime.now(pytz.timezone(widget_timezone_name(self.config, widget_name)))
             fallback_rows = len(calendar.Calendar(calendar.SUNDAY).monthdayscalendar(today.year, today.month))
             return {
                 "cell_w": cell_w,
@@ -5044,6 +5140,16 @@ class MagicMirrorApp(QMainWindow):
 
         grid_w = cell_w * 7
         grid_h = sum(row_heights)
+        if target_size is not None:
+            cell_w = max(1, (target_size.width() - 20) // 7)
+            grid_w = cell_w * 7
+            available = max(len(row_heights), target_size.height() - title_h - dow_h - 20)
+            # Use the full height while preserving the relative space of busier weeks.
+            weights = list(row_heights)
+            total = sum(weights)
+            edges = [round(available * sum(weights[:index]) / total) for index in range(len(weights) + 1)]
+            row_heights = [edges[index + 1] - edges[index] for index in range(len(weights))]
+            grid_h = sum(row_heights)
         return {
             "cell_w": cell_w,
             "row_heights": row_heights,
@@ -5061,13 +5167,60 @@ class MagicMirrorApp(QMainWindow):
             "body_metrics": body_metrics,
         }
 
+    def get_widget_layout_rects(self):
+        if self.drag_data.get("resize_rects") is not None:
+            # Scale the preview without repeating bounding-box measurement or
+            # layout packing for each pointer event. Neighbors stay in place.
+            if (self.drag_data["surface_size"] == self.central_widget.size()
+                    and self.drag_data["page"] == self.config.get("active_page", "default")):
+                return self.drag_data["resize_raw"], self.drag_data["resize_rects"]
+            self.cancel_layout_gesture()
+        raw = {name: self.measure_widget_bbox(name) for name in self.get_sorted_widget_names()
+               if self.widget_is_visible(name)}
+        raw = {name: rect for name, rect in raw.items() if rect and not rect.isEmpty()}
+        locked = tuple(name for name in raw if self.get_widget_layout(name).get("locked"))
+        tickers = tuple(name for name in raw if self.config.get("widget_settings", {}).get(name, {}).get("style") == "Ticker")
+        desired = {}
+        for name, rect in raw.items():
+            layout = self.get_widget_layout(name)
+            desired[name] = QRect(rect.x(), rect.y(),
+                                  rect.width() if name in tickers else max(1, int(rect.width() * layout["fit_scale_x"] + 1e-6)),
+                                  max(1, int(rect.height() * layout["fit_scale_y"] + 1e-6)))
+        moving = self.drag_data.get("widget")
+        size = self.central_widget.size()
+        key = (size.width(), size.height(), locked, tickers, moving,
+               tuple((name, rect.getRect()) for name, rect in desired.items()))
+        if getattr(self, "_arranged_layout_key", None) != key:
+            self._arranged_layout = arrange_widgets(desired, size.width(), size.height(),
+                                                    locked=locked, tickers=tickers, moving=moving)
+            self._arranged_layout_key = key
+        return raw, self._arranged_layout
+
     def get_widget_bbox(self, widget_name):
+        return self.get_widget_layout_rects()[1].get(widget_name)
+
+    @staticmethod
+    def text_layout_metrics(font, text):
+        metrics = QFontMetrics(font)
+        lines = text.split("\n")
+        heading_font = QFont(font)
+        heading_font.setBold(True)
+        heading_metrics = QFontMetrics(heading_font)
+        width = max((heading_metrics if i == 0 and len(lines) > 1 else metrics).horizontalAdvance(line)
+                    for i, line in enumerate(lines))
+        gap = max(4, int(metrics.height() * 0.16))
+        height = len(lines) * metrics.height() + (len(lines) - 1) * gap
+        return width, height, gap, max(10, int(metrics.averageCharWidth() * 2)), max(7, int(metrics.height() * 0.25))
+
+    def measure_widget_bbox(self, widget_name):
         widget = self.widget_manager.widgets.get(widget_name)
         if not widget:
             return None
         widget_type = widget_name.split("_")[0]
 
-        if widget_type in ("photomemories",):
+        photo_path = getattr(widget, "current_photo_path", "")
+        photo = QPixmap(photo_path) if photo_path and os.path.exists(photo_path) else QPixmap()
+        if widget_type == "photomemories" and not photo.isNull():
             settings = self.config.get("widget_settings", {}).get(widget_name, {})
             try:
                 default_scale = 0.35 if widget_type == "photomemories" else 0.3
@@ -5077,8 +5230,7 @@ class MagicMirrorApp(QMainWindow):
             scale = max(0.1, min(1.0, scale))
 
             base_width = max(120, int(self.central_widget.width() * scale))
-            path = getattr(widget, "current_photo_path", "")
-            pixmap = QPixmap(path) if path and os.path.exists(path) else QPixmap()
+            pixmap = photo
 
             if not pixmap.isNull() and pixmap.width() > 0:
                 text_width = base_width
@@ -5102,7 +5254,7 @@ class MagicMirrorApp(QMainWindow):
 
         if widget_type == "ical":
             settings = self.config.get("widget_settings", {}).get(widget_name, {})
-            if settings.get("style", "Agenda") == "Month Calendar":
+            if settings.get("style", "Agenda") == "Month Calendar" and getattr(widget, "month_calendar_data", None):
                 layout = self.get_ical_month_layout(widget_name, getattr(widget, "month_calendar_data", None))
                 text_width = layout["outer_w"]
                 text_height = layout["outer_h"]
@@ -5119,9 +5271,9 @@ class MagicMirrorApp(QMainWindow):
         widget_scale = widget_settings.get("font_scale", 1.0)
         
         layout_cfg = self.get_widget_layout(widget_name)
-        size_scale = max(0.5, float(layout_cfg.get("width", 0.18)) / 0.18)
+        size_scale = 1.0 if layout_cfg.get("fixed_size") else max(0.5, float(layout_cfg.get("width", 0.18)) / 0.18)
         final_scale = widget.params["scale"] * scale_multiplier * widget_scale * size_scale
-        font = QFont(self.config.get("font_family", "Helvetica")); font.setPointSizeF(final_scale * 10)
+        font = QFont(self.config.get("font_family", "Helvetica")); font.setPointSizeF(max(final_scale * 10, float(widget_settings.get("minimum_text_size", 0))))
         font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
         font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
         metrics = QFontMetrics(font)
@@ -5131,19 +5283,21 @@ class MagicMirrorApp(QMainWindow):
         if settings.get("style") == "Ticker":
             return self.get_ticker_rect(int(layout_cfg["y"] * self.central_widget.height()),
                                         layout_cfg.get("anchor", "nw"), metrics.height() + 10)
+        elif layout_cfg.get("fixed_size"):
+            return self.fixed_text_rect(layout_cfg)
         else:
-            lines = text_content.split("\n")
-            if not lines:
-                return None
-            text_width = max(metrics.horizontalAdvance(line) for line in lines) if lines else 0
-            text_height = sum(metrics.height() for _ in lines) + (len(lines) - 1) * 5
+            if widget_type == "photomemories" and photo_path:
+                text_content = "Photo unavailable"
+                font.setPointSizeF(0.9 * widget_scale * size_scale * 10)
+            text_width, text_height, _, padding_x, padding_y = self.text_layout_metrics(font, text_content)
 
         pos = self.get_widget_layout(widget_name)
         anchor_x = int(pos["x"] * self.central_widget.width())
         anchor_y = int(pos["y"] * self.central_widget.height())
         anchor = pos.get("anchor", "nw")
         x0, y0 = self._get_top_left_for_anchor(anchor, (anchor_x, anchor_y), text_width, text_height)
-        return QRect(int(x0), int(y0), int(text_width) + 2, int(text_height) + 2)
+        return QRect(int(x0) - padding_x - 2, int(y0) - padding_y - 2,
+                     text_width + 2 * padding_x + 4, text_height + 2 * padding_y + 4)
 
     def get_ticker_rect(self, y, anchor, strip_height):
         height = min(int(strip_height), self.central_widget.height())
@@ -5153,6 +5307,46 @@ class MagicMirrorApp(QMainWindow):
             y -= height / 2
         top = max(0, min(int(y), self.central_widget.height() - height))
         return QRect(0, top, self.central_widget.width(), height)
+
+    def fixed_text_rect(self, layout):
+        width = max(40, round(layout["width"] * self.central_widget.width()))
+        height = max(30, round(layout["height"] * self.central_widget.height()))
+        point = (layout["x"] * self.central_widget.width(), layout["y"] * self.central_widget.height())
+        x, y = self._get_top_left_for_anchor(layout.get("anchor", "nw"), point, width, height)
+        return QRect(round(x), round(y), width, height)
+
+    def spread_readable_pages(self):
+        self.cancel_layout_gesture()
+        names = [name for name in self.get_sorted_widget_names() if self.widget_is_visible(name)]
+        if not names:
+            return "There are no visible widgets on this page."
+        self.push_undo_snapshot()
+        for name in names:
+            self.get_widget_layout(name)["fit_scale_x"] = 1.0
+            self.get_widget_layout(name)["fit_scale_y"] = 1.0
+        raw = {name: self.measure_widget_bbox(name) for name in names}
+        raw = {name: rect for name, rect in raw.items() if rect and not rect.isEmpty()}
+        tickers = [name for name in raw if self.config.get("widget_settings", {}).get(name, {}).get("style") == "Ticker"]
+        pages = paginate_widgets(raw, self.central_widget.width(), self.central_widget.height(),
+                                 locked=[name for name in raw if self.get_widget_layout(name).get("locked")], tickers=tickers)
+        current = self.config.get("active_page", "default")
+        page_names = self.config.setdefault("layout_pages", [current])
+        for index, rects in enumerate(pages):
+            page = current
+            if index:
+                number = index + 1
+                page = f"{current}-{number}"
+                while page in page_names:
+                    number += 1
+                    page = f"{current}-{number}"
+                page_names.append(page)
+            for name, rect in rects.items():
+                layout = self.get_widget_layout(name)
+                layout["page"] = page
+                self.store_displayed_layout({name: rect})
+        self.central_widget.update()
+        self.save_config()
+        return f"Arranged {len(raw)} widgets across {len(pages)} page(s). Switch pages in Settings. Undo is available in Edit layout."
 
     def draw_text(self, painter, text, pos, font_scale, **kwargs):
         if not text:
@@ -5166,10 +5360,10 @@ class MagicMirrorApp(QMainWindow):
         # Apply per-widget font scale
         widget_scale = settings.get("font_scale", 1.0)
         layout_cfg = self.get_widget_layout(widget_name) if widget_name else default_layout_meta()
-        size_scale = max(0.5, float(layout_cfg.get("width", 0.18)) / 0.18)
+        size_scale = 1.0 if layout_cfg.get("fixed_size") else max(0.5, float(layout_cfg.get("width", 0.18)) / 0.18)
         final_font_scale = font_scale * widget_scale * size_scale
 
-        font = QFont(self.config.get("font_family", "Helvetica")); font.setPointSizeF(final_font_scale * 10)
+        font = QFont(self.config.get("font_family", "Helvetica")); font.setPointSizeF(max(final_font_scale * 10, float(settings.get("minimum_text_size", 0))))
         font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
         font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
         painter.setFont(font)
@@ -5195,9 +5389,10 @@ class MagicMirrorApp(QMainWindow):
             painter.save()
             painter.setClipRect(strip_rect)
             painter.fillRect(strip_rect, QColor(8, 10, 14, 185))
-            painter.setPen(QColor(255, 255, 255, 28))
-            painter.drawLine(strip_rect.left(), strip_rect.top(), strip_rect.right(), strip_rect.top())
-            painter.drawLine(strip_rect.left(), strip_rect.bottom(), strip_rect.right(), strip_rect.bottom())
+            if not self.config.get("hide_widget_outlines", False):
+                painter.setPen(QColor(255, 255, 255, 28))
+                painter.drawLine(strip_rect.left(), strip_rect.top(), strip_rect.right(), strip_rect.top())
+                painter.drawLine(strip_rect.left(), strip_rect.bottom(), strip_rect.right(), strip_rect.bottom())
 
             baseline_y = y + metrics.ascent() - metrics.height()/2
             
@@ -5225,18 +5420,29 @@ class MagicMirrorApp(QMainWindow):
                      widget.ticker_scroll_x += (text_width + gap)
             painter.restore()
 
+        elif layout_cfg.get("fixed_size"):
+            rect = self.fixed_text_rect(layout_cfg)
+            painter.save()
+            painter.setClipRect(rect)
+            painter.setBrush(QBrush(QColor(8, 10, 14, 118 if self.config.get("background_mode") != "None" else 72)))
+            painter.setPen(Qt.PenStyle.NoPen if self.config.get("hide_widget_outlines", False) else QPen(QColor(255, 255, 255, 26), 1))
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 8, 8)
+            inner = rect.adjusted(12, 8, -12, -8)
+            font.setBold(False); painter.setFont(font)
+            line_height = metrics.height() + 4
+            lines = wrapped_text_lines(text, metrics, inner.width(), max(0, inner.height() // line_height))
+            painter.setPen(QColor(*self.config.get("text_color", [255, 255, 255])))
+            for index, line in enumerate(lines):
+                painter.drawText(inner.x(), inner.y() + metrics.ascent() + index * line_height, line)
+            painter.restore()
         else:
             # Normal multi-line drawing logic
             lines = text.split("\n")
-            line_gap = max(4, int(metrics.height() * 0.16))
-            max_width = max(metrics.horizontalAdvance(line) for line in lines)
-            total_height = sum(metrics.height() for _ in lines) + (len(lines) - 1) * line_gap
+            max_width, total_height, line_gap, padding_x, padding_y = self.text_layout_metrics(font, text)
             anchor = kwargs.get("anchor", "nw")
 
             x, y = self._get_top_left_for_anchor(anchor, pos, max_width, total_height)
 
-            padding_x = max(10, int(metrics.averageCharWidth() * 2.0))
-            padding_y = max(7, int(metrics.height() * 0.25))
             bg_rect = QRect(
                 int(x) - padding_x,
                 int(y) - padding_y,
@@ -5245,7 +5451,7 @@ class MagicMirrorApp(QMainWindow):
             )
             surface_alpha = 118 if self.config.get("background_mode") != "None" else 72
             painter.setBrush(QBrush(QColor(8, 10, 14, surface_alpha)))
-            painter.setPen(QPen(QColor(255, 255, 255, 26), 1))
+            painter.setPen(Qt.PenStyle.NoPen if self.config.get("hide_widget_outlines", False) else QPen(QColor(255, 255, 255, 26), 1))
             painter.drawRoundedRect(bg_rect, 8, 8)
 
             for i, line in enumerate(lines):
@@ -5300,13 +5506,13 @@ class MagicMirrorApp(QMainWindow):
         scaled = pixmap.scaled(target_w, target_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
         painter.drawPixmap(rect, scaled)
 
-    def draw_ical_month_widget(self, painter, widget_name, calendar_data):
+    def draw_ical_month_widget(self, painter, widget_name, calendar_data, target_rect=None):
         pos = self.get_widget_layout(widget_name)
         anchor_x = int(pos["x"] * self.central_widget.width())
         anchor_y = int(pos["y"] * self.central_widget.height())
         anchor = pos.get("anchor", "nw")
 
-        layout = self.get_ical_month_layout(widget_name, calendar_data)
+        layout = self.get_ical_month_layout(widget_name, calendar_data, target_rect.size() if target_rect is not None else None)
         cell_w = layout["cell_w"]
         row_heights = layout["row_heights"]
         title_h = layout["title_h"]
@@ -5320,6 +5526,8 @@ class MagicMirrorApp(QMainWindow):
         body_metrics = layout["body_metrics"]
 
         x0, y0 = self._get_top_left_for_anchor(anchor, (anchor_x, anchor_y), outer_w, outer_h)
+        if target_rect is not None:
+            x0, y0 = target_rect.x(), target_rect.y()
         panel_rect = QRect(int(x0), int(y0), int(outer_w), int(outer_h))
 
         painter.setPen(Qt.PenStyle.NoPen)
@@ -5336,11 +5544,18 @@ class MagicMirrorApp(QMainWindow):
         use_sharp_text = self.config.get("sharp_text_mode", False)
 
         painter.setFont(title_font)
+        widget = self.widget_manager.widgets.get(widget_name)
+        calendar_title = calendar_data.get("month_name", "Calendar")
+        if widget and widget.showing_cached:
+            calendar_title += " · " + widget.freshness_text()
+        elif widget and widget.calendar_warning:
+            calendar_title += " · " + widget.calendar_warning
+        calendar_title = title_metrics.elidedText(calendar_title, Qt.TextElideMode.ElideRight, int(outer_w) - 24)
         if not use_sharp_text:
             painter.setPen(shadow_color)
-            painter.drawText(QPoint(int(x0) + 12 + 1, int(y0) + title_metrics.ascent() + 10 + 1), calendar_data.get("month_name", "Calendar"))
+            painter.drawText(QPoint(int(x0) + 12 + 1, int(y0) + title_metrics.ascent() + 10 + 1), calendar_title)
         painter.setPen(text_color)
-        painter.drawText(QPoint(int(x0) + 12, int(y0) + title_metrics.ascent() + 10), calendar_data.get("month_name", "Calendar"))
+        painter.drawText(QPoint(int(x0) + 12, int(y0) + title_metrics.ascent() + 10), calendar_title)
 
         grid_x = int(x0) + 10
         grid_y = int(y0) + 10 + title_h + dow_h
@@ -5359,7 +5574,7 @@ class MagicMirrorApp(QMainWindow):
         weeks = [week for week in weeks if any(day_num for day_num in week)]
         if not weeks:
             weeks = [[0] * 7]
-        today = datetime.now().date()
+        today = datetime.now(pytz.timezone(widget_timezone_name(self.config, widget_name))).date()
         events_by_day = calendar_data.get("events", {})
 
         painter.setFont(body_font)
@@ -5391,9 +5606,12 @@ class MagicMirrorApp(QMainWindow):
                 if not day_events:
                     continue
 
-                max_event_chars = max(8, int((cell_w - 12) / max(6, body_metrics.averageCharWidth())))
-                event_y = cell_rect.y() + 22
-                for event_item in day_events:
+                event_y = cell_rect.y() + max(22, body_metrics.height() + 8)
+                capacity = max(0, (cell_rect.bottom() - 4 - event_y) // (body_metrics.height() + 2))
+                visible_events = day_events[:capacity]
+                if len(day_events) > capacity and capacity:
+                    visible_events = day_events[:capacity - 1] + [{"text": f"+{len(day_events) - capacity + 1} more"}]
+                for event_item in visible_events:
                     if isinstance(event_item, dict):
                         event_text = event_item.get("text", "")
                         event_color_hex = event_item.get("color", "#7dd3fc")
@@ -5402,7 +5620,7 @@ class MagicMirrorApp(QMainWindow):
                         event_text = str(event_item)
                         event_color_hex = "#7dd3fc"
                         ongoing = False
-                    trimmed = event_text if len(event_text) <= max_event_chars else event_text[:max_event_chars - 1] + "…"
+                    trimmed = body_metrics.elidedText(event_text, Qt.TextElideMode.ElideRight, max(1, cell_w - 12))
                     event_rect = QRect(cell_rect.x() + 6, event_y, cell_w - 12, body_metrics.height())
                     color = QColor(event_color_hex)
                     if not color.isValid():
@@ -5422,14 +5640,31 @@ class MagicMirrorApp(QMainWindow):
                 return
             for name, rect in list(self.widget_resize_hitboxes.items()):
                 if self.widget_is_visible(name) and rect.contains(click_point):
+                    if self.get_widget_layout(name).get("locked"):
+                        return
+                    raw, arranged = self.get_widget_layout_rects()
+                    if name not in arranged:
+                        return
                     self.drag_data = {
                         "widget": name,
-                        "start_pos": event.position().toPoint(),
+                        "start_pos": QPointF(event.position()),
                         "start_widget_pos": self.config["widget_positions"][name].copy(),
                         "mode": "resize",
                         "start_scale": self.get_widget_resize_value(name),
+                        "start_bbox": QRect(arranged[name]),
+                        "resize_raw": {key: QRect(value) for key, value in raw.items()},
+                        "resize_rects": {key: QRect(value) for key, value in arranged.items()},
+                        "preview_ratio": 1.0,
+                        "undo_pushed": False,
+                        "undo_before": list(self.undo_stack),
+                        "redo_before": list(self.redo_stack),
+                        "surface_size": self.central_widget.size(),
+                        "page": self.config.get("active_page", "default"),
                     }
-                    self.push_undo_snapshot()
+                    self.selected_widgets = {name}
+                    self.layout_feedback = ""
+                    self.layout_blocked = False
+                    self.central_widget.setCursor(Qt.CursorShape.SizeFDiagCursor)
                     return
             for name, rect in list(self.widget_delete_hitboxes.items()):
                 if self.widget_is_visible(name) and rect.contains(click_point):
@@ -5446,25 +5681,35 @@ class MagicMirrorApp(QMainWindow):
                     if bbox and bbox.contains(click_point):
                         if self.get_widget_layout(name).get("locked"):
                             return
-                        self.push_undo_snapshot()
-                        # Switch anchor to 'nw' to keep top-left corner in spot
-                        pos_config = self.get_widget_layout(name)
-                        if pos_config.get("anchor") != "nw":
-                            new_x = bbox.x() / self.central_widget.width()
-                            new_y = bbox.y() / self.central_widget.height()
-                            pos_config["anchor"] = "nw"
-                            pos_config["x"] = new_x
-                            pos_config["y"] = new_y
+                        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                            if name in self.selected_widgets:
+                                self.selected_widgets.remove(name)
+                            else:
+                                self.selected_widgets.add(name)
                             self.central_widget.update()
-
+                            return
+                        raw, arranged = self.get_widget_layout_rects()
+                        if name not in self.selected_widgets:
+                            self.selected_widgets = {name}
+                        self.selected_widgets = self.movable_widget_selection(arranged)
                         self.drag_data = {
-                            "widget": name,
-                            "start_pos": event.position().toPoint(),
+                            "widget": name, "mode": "move", "start_scale": None,
+                            "start_pos": QPointF(event.position()),
                             "start_widget_pos": self.config["widget_positions"][name].copy(),
-                            "mode": "move",
-                            "start_scale": None,
+                            "start_bbox": QRect(arranged[name]),
+                            "group_starts": {key: QRect(arranged[key]) for key in self.selected_widgets},
+                            "resize_raw": {key: QRect(value) for key, value in raw.items()},
+                            "resize_rects": {key: QRect(value) for key, value in arranged.items()},
+                            "undo_pushed": False, "undo_before": list(self.undo_stack), "redo_before": list(self.redo_stack),
+                            "surface_size": self.central_widget.size(), "page": self.config.get("active_page", "default"),
                         }
+                        self.layout_feedback = ""
+                        self.layout_blocked = False
+                        self.setFocus()
+                        self.central_widget.update()
                         return
+            self.selected_widgets.clear()
+            self.central_widget.update()
 
     def add_widget_from_edit_overlay(self):
         widget_types = [w for w in sorted(WIDGET_CLASSES.keys()) if w not in {"sunrise"}]
@@ -5486,8 +5731,12 @@ class MagicMirrorApp(QMainWindow):
 
     def central_widget_mouse_move(self, event):
         self.show_overlay_controls()
+        if self.edit_mode and not self.drag_data["widget"]:
+            over_handle = any(rect.contains(event.position().toPoint())
+                              for rect in self.widget_resize_hitboxes.values())
+            self.central_widget.setCursor(Qt.CursorShape.SizeFDiagCursor if over_handle else Qt.CursorShape.ArrowCursor)
         if self.edit_mode and self.drag_data["widget"] and event.buttons() & Qt.MouseButton.LeftButton:
-            delta = event.position().toPoint() - self.drag_data["start_pos"]
+            delta = event.position() - QPointF(self.drag_data["start_pos"])
             if self.central_widget.width() == 0 or self.central_widget.height() == 0:
                 return
             
@@ -5495,36 +5744,214 @@ class MagicMirrorApp(QMainWindow):
             if self.drag_data.get("start_widget_pos"):
                 with QMutexLocker(self.config_mutex):
                     if self.drag_data.get("mode") == "resize":
-                        scale_delta = max(delta.x() / max(1, self.central_widget.width()), delta.y() / max(1, self.central_widget.height())) * 2.0
-                        new_scale = float(self.drag_data.get("start_scale") or 1.0) + scale_delta
-                        self.set_widget_resize_value(self.drag_data["widget"], new_scale)
+                        self.update_widget_resize_preview(event.position())
                     else:
-                        new_x = self.drag_data["start_widget_pos"]["x"] + delta.x() / self.central_widget.width()
-                        new_y = self.drag_data["start_widget_pos"]["y"] + delta.y() / self.central_widget.height()
-                        if self.config.get("snap_to_grid", True):
-                            g = float(self.config.get("grid_size", 0.05))
-                            if g > 0:
-                                new_x = round(new_x / g) * g
-                                new_y = round(new_y / g) * g
-                        self.config["widget_positions"][self.drag_data["widget"]]["x"] = max(0.0, min(1.0, new_x))
-                        self.config["widget_positions"][self.drag_data["widget"]]["y"] = max(0.0, min(1.0, new_y))
-                        self.alignment_guides = []
-                        center_tol = 0.02
-                        if abs(new_x - 0.5) <= center_tol:
-                            self.alignment_guides.append({"axis": "x", "value": self.central_widget.width() * 0.5})
-                        if abs(new_y - 0.5) <= center_tol:
-                            self.alignment_guides.append({"axis": "y", "value": self.central_widget.height() * 0.5})
+                        self.update_widget_move_preview(event.position())
                 self.central_widget.update()
+
+    def update_widget_move_preview(self, position):
+        data = self.drag_data
+        name = data["widget"]
+        delta = position - data["start_pos"]
+        if delta.isNull() and not data["undo_pushed"]:
+            return
+        if self.config.get("snap_to_grid", True):
+            grid = float(self.config.get("grid_size", 0.01))
+            step_x, step_y = max(1, self.central_widget.width() * grid), max(1, self.central_widget.height() * grid)
+            delta = QPointF(round(delta.x() / step_x) * step_x, round(delta.y() / step_y) * step_y)
+        starts = data["group_starts"]
+        rects, guides, blocked = guided_group_move(starts, delta, self.central_widget.rect(),
+            [r for key, r in data["resize_rects"].items() if key not in starts], snap=True)
+        self.layout_blocked = blocked
+        self.layout_feedback = "Another widget is in the way." if blocked else ""
+        self.alignment_guides = guides
+        if not blocked and any(rect != data["resize_rects"][key] for key, rect in rects.items()):
+            if not data["undo_pushed"]:
+                self.push_undo_snapshot()
+                data["undo_pushed"] = True
+            data["resize_rects"].update(rects)
+
+    def movable_widget_selection(self, rects):
+        selected = {name for name in self.selected_widgets if name in rects and not self.get_widget_layout(name).get("locked")}
+        groups = {(self.get_widget_layout(name).get("group") or "").strip() for name in selected} - {""}
+        return selected | {name for name in rects if not self.get_widget_layout(name).get("locked")
+                           and (self.get_widget_layout(name).get("group") or "").strip() in groups}
+
+    def select_visible_widgets(self, *, clear=False):
+        if self.drag_data.get("widget"):
+            return
+        self.selected_widgets = set() if clear else {
+            name for name in self.get_widget_layout_rects()[1] if not self.get_widget_layout(name).get("locked")}
+        self.layout_feedback = ""
+        self.layout_blocked = False
+        self.central_widget.update()
+        self.setFocus()
+
+    def store_displayed_layout(self, rects):
+        for key, target in rects.items():
+            raw = self.measure_widget_bbox(key)
+            if not raw:
+                continue
+            layout = self.get_widget_layout(key)
+            layout["fit_scale_x"] = target.width() / max(1, raw.width())
+            layout["fit_scale_y"] = target.height() / max(1, raw.height())
+            for axis, delta, extent in (("x", target.x() - raw.x(), self.central_widget.width()),
+                                       ("y", target.y() - raw.y(), self.central_widget.height())):
+                layout[axis] = (int(layout[axis] * extent) + delta + 1e-6) / max(1, extent)
+
+    def arrange_selected_widgets(self, operation):
+        if self.drag_data.get("widget"):
+            return
+        rects = self.get_widget_layout_rects()[1]
+        names = [name for name in self.selected_widgets if name in rects and not self.get_widget_layout(name).get("locked")]
+        try:
+            arranged = arrange_selection(rects, names, operation, self.central_widget.rect())
+        except ValueError as error:
+            self.layout_feedback = str(error)
+            self.layout_blocked = True
+        else:
+            if arranged != rects:
+                self.push_undo_snapshot()
+                self.store_displayed_layout(arranged)
+                self.save_config()
+            self.layout_feedback = ""
+            self.layout_blocked = False
+        self.central_widget.update()
+        self.setFocus()
+
+    def nudge_selected_widgets(self, dx, dy):
+        if self.drag_data.get("widget"):
+            return
+        current = self.get_widget_layout_rects()[1]
+        self.selected_widgets = self.movable_widget_selection(current)
+        names = self.selected_widgets
+        if not names:
+            return
+        proposed = {name: rect.translated(dx, dy) if name in names else QRect(rect) for name, rect in current.items()}
+        self.layout_blocked = not layout_fits(proposed, self.central_widget.rect())
+        self.layout_feedback = "Another widget or the screen edge is in the way." if self.layout_blocked else ""
+        if not self.layout_blocked:
+            self.push_undo_snapshot()
+            self.store_displayed_layout(proposed)
+            self.save_config()
+        self.central_widget.update()
+
+    def cancel_layout_gesture(self):
+        data = self.drag_data
+        if not data.get("resize_rects"):
+            return False
+        self.undo_stack = data["undo_before"]
+        self.redo_stack = data["redo_before"]
+        self.drag_data = {"widget": None, "start_pos": None, "start_widget_pos": None, "mode": "move", "start_scale": None}
+        self.alignment_guides = []
+        self.layout_blocked = False
+        self.layout_feedback = ""
+        self.central_widget.unsetCursor()
+        self.central_widget.update()
+        return True
+
+    def is_month_calendar(self, name):
+        return name.split("_")[0] == "ical" and self.config.get("widget_settings", {}).get(name, {}).get("style") == "Month Calendar"
+
+    def set_calendar_height(self, name, percent):
+        raw, arranged = self.get_widget_layout_rects()
+        if name not in arranged or not self.is_month_calendar(name):
+            return
+        if self.get_widget_layout(name).get("locked"):
+            self.layout_feedback = "Unlock the calendar to change its height."
+            return
+        start = arranged[name]
+        target, blocked = resize_calendar_rect(start, QPointF(0, self.central_widget.height() * percent / 100 - start.height()),
+                                               self.central_widget.rect(), [rect for key, rect in arranged.items() if key != name])
+        if target != start:
+            self.push_undo_snapshot()
+            arranged = dict(arranged); arranged[name] = target
+            self.store_displayed_layout(arranged)
+        self.layout_feedback = "Height stopped at another widget or the screen edge." if blocked else ""
+        self.layout_blocked = blocked
+        self.central_widget.update()
+
+    def update_widget_resize_preview(self, position):
+        data = self.drag_data
+        name, scale = data["widget"], data["start_scale"]
+        if self.is_month_calendar(name):
+            rect, self.layout_blocked = resize_calendar_rect(
+                data["start_bbox"], position - data["start_pos"], self.central_widget.rect(),
+                [rect for key, rect in data["resize_rects"].items() if key != name])
+            self.layout_feedback = "Resize stopped at another widget or the screen edge." if self.layout_blocked else ""
+            if rect != data["resize_rects"][name]:
+                if not data["undo_pushed"]:
+                    self.push_undo_snapshot(); data["undo_pushed"] = True
+                data["resize_rects"][name] = rect
+            return
+        is_photo = name.split("_")[0] == "photomemories"
+        lower, upper = (0.1, 1.0) if is_photo else (0.5, 3.0)
+        rect, ratio = resize_widget_rect(
+            data["start_bbox"], position - data["start_pos"], self.central_widget.rect(),
+            [rect for key, rect in data["resize_rects"].items() if key != name],
+            minimum=min(1.0, lower / scale), maximum=max(1.0, upper / scale),
+            ticker=self.config.get("widget_settings", {}).get(name, {}).get("style") == "Ticker")
+        start = data["start_bbox"]
+        delta = position - data["start_pos"]
+        ticker = self.config.get("widget_settings", {}).get(name, {}).get("style") == "Ticker"
+        change = delta.y() / max(1, start.height()) if ticker else (delta.x() * start.width() + delta.y() * start.height()) / max(1, start.width() ** 2 + start.height() ** 2)
+        requested = max(min(1.0, lower / scale), min(max(1.0, upper / scale), 1 + change))
+        self.layout_blocked = ratio < requested - 0.001
+        self.layout_feedback = "Resize stopped at another widget or the screen edge." if self.layout_blocked else ""
+        if rect == data["resize_rects"][name]:
+            return
+        if not data["undo_pushed"]:
+            self.push_undo_snapshot()
+            data["undo_pushed"] = True
+        data["resize_rects"][name] = rect
+        data["preview_ratio"] = ratio
+
+    def finish_widget_resize(self):
+        data = self.drag_data
+        if not data["undo_pushed"]:
+            return False
+        name = data["widget"]
+        requested_scale = data["start_scale"] * data["preview_ratio"]
+        if not self.is_month_calendar(name):
+            self.set_widget_resize_value(name, requested_scale)
+        self.store_displayed_layout(data["resize_rects"])
+        return True
+
+    def cancel_widget_resize(self):
+        if self.drag_data.get("mode") != "resize":
+            return False
+        return self.cancel_layout_gesture()
 
     def central_widget_mouse_release(self, event):
         if self.edit_mode and self.drag_data["widget"] and event.button() == Qt.MouseButton.LeftButton:
-            self.drag_data["widget"] = None
-            self.drag_data["mode"] = "move"
-            self.drag_data["start_scale"] = None
+            changed = True
+            if self.drag_data.get("mode") == "resize":
+                # Mouse release may carry a final position with no preceding move.
+                self.update_widget_resize_preview(event.position())
+                changed = self.finish_widget_resize()
+            else:
+                self.update_widget_move_preview(event.position())
+                changed = self.drag_data["undo_pushed"]
+                if changed:
+                    self.store_displayed_layout(self.drag_data["resize_rects"])
+            self.drag_data = {"widget": None, "start_pos": None, "start_widget_pos": None,
+                              "mode": "move", "start_scale": None}
+            self.central_widget.unsetCursor()
             self.alignment_guides = []
-            self.save_config()
+            self.central_widget.update()
+            if changed:
+                self.save_config()
 
     def keyPressEvent(self, event):
+        arrows = {Qt.Key.Key_Left: (-1, 0), Qt.Key.Key_Right: (1, 0), Qt.Key.Key_Up: (0, -1), Qt.Key.Key_Down: (0, 1)}
+        if self.edit_mode and event.key() in arrows:
+            dx, dy = arrows[event.key()]
+            step = 10 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
+            self.nudge_selected_widgets(dx * step, dy * step)
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Escape and self.cancel_layout_gesture():
+            return
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier and event.key() == Qt.Key.Key_Comma:
             self.open_settings_dialog()
             return
@@ -5544,6 +5971,7 @@ class MagicMirrorApp(QMainWindow):
             self.open_settings_dialog()
 
     def open_settings_dialog(self, widget_name=None, widget_tab=False):
+        self.cancel_widget_resize()
         dialog = SettingsDialog(self)
         if widget_tab or self.sender() == self.edit_button:
             dialog.tabs.setCurrentWidget(dialog.widget_tab)
@@ -5557,6 +5985,7 @@ class MagicMirrorApp(QMainWindow):
         dialog.exec()
 
     def toggle_edit_mode(self):
+        self.cancel_layout_gesture()
         self.edit_mode = not self.edit_mode
         if self.edit_mode:
             self.overlay_hide_timer.stop()
@@ -5725,10 +6154,10 @@ class MagicMirrorApp(QMainWindow):
             self.ticker_timer.stop()
         if hasattr(self, "timer") and self.timer.isActive():
             self.timer.stop()
-        if hasattr(self, "cap") and self.cap and self.cap.isOpened():
-            self.cap.release()
-        if getattr(self, "media_backend", None) is not None:
-            self.media_backend.stop()
+        backend = getattr(self, "media_backend", None)
+        self.frame_pipeline.close(backend if isinstance(backend, OpenCvMediaBackend) else None)
+        if backend is not None and not isinstance(backend, OpenCvMediaBackend):
+            backend.stop()
 
         super().closeEvent(event)
 
@@ -5755,6 +6184,7 @@ if __name__ == "__main__":
         threading.excepthook = thread_relaunch_on_crash
 
     app = QApplication(sys.argv)
+    app.setApplicationVersion(APP_VERSION)
     default_font = app.font()
     default_font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
     default_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)

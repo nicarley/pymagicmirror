@@ -8,7 +8,9 @@ from urllib.parse import parse_qs, urlparse
 
 from PySide6.QtGui import QFontDatabase
 
-from widget_manager import WIDGET_CLASSES
+import pytz
+from app_version import APP_VERSION, RELEASE_NOTES
+from widget_manager import WIDGET_CLASSES, preview_calendar
 
 
 THEME_PRESETS = {
@@ -39,6 +41,7 @@ addField(cg,'Mirror video',()=>buildInput('checkbox',config.mirror_video,e=>{con
 addField(cg,'Start in fullscreen',()=>buildInput('checkbox',config.fullscreen,e=>{config.fullscreen=e.target.checked}));
 tab.appendChild(camera);
 const system=createSection('System'),sg=document.createElement('div');sg.className='grid-2';system.appendChild(sg);
+addField(sg,'Default timezone',()=>buildSelect(meta.timezones,config.timezone||'US/Central',e=>{config.timezone=e.target.value}));
 addField(sg,'Feed refresh',()=>buildSelect(meta.feed_refresh_options,String(config.feed_refresh_interval_ms),e=>{config.feed_refresh_interval_ms=parseInt(e.target.value,10)||3600000}));
 addField(sg,'Render FPS',()=>buildSelect(['15','24','30','60'],String(config.camera_fps||30),e=>{config.camera_fps=parseInt(e.target.value,10)||30}));
 addField(sg,'Enable web management',()=>buildInput('checkbox',config.web_server_enabled,e=>{config.web_server_enabled=e.target.checked}));
@@ -47,6 +50,14 @@ addField(sg,'Auto relaunch on crash',()=>buildInput('checkbox',config.auto_relau
 addField(sg,'Snap widgets to grid',()=>buildInput('checkbox',config.snap_to_grid,e=>{config.snap_to_grid=e.target.checked}));
 addField(sg,'Active page',()=>buildSelect(meta.layout_pages,config.active_page,e=>{config.active_page=e.target.value;renderPreviewWidgets()}));
 tab.appendChild(system);
+const readableRow=document.createElement('div');readableRow.className='inline-row';
+const readableBtn=document.createElement('button');readableBtn.className='secondary';readableBtn.textContent='Spread across readable pages';readableBtn.onclick=()=>callAction('readable_pages');readableRow.appendChild(readableBtn);
+const undoPages=document.createElement('button');undoPages.className='secondary';undoPages.textContent='Undo layout change';undoPages.onclick=()=>callAction('undo_layout');readableRow.appendChild(undoPages);system.appendChild(readableRow);
+const recovery=createSection('Restore previous settings');
+const recoveryInfo=document.createElement('p');recoveryInfo.className='helper-text';recoveryInfo.textContent=meta.recovery_notice||'Restore a saved backup if you need to undo a settings change. Current settings are backed up first.';recovery.appendChild(recoveryInfo);
+const backupRow=document.createElement('div');backupRow.className='inline-row';const backupSelect=buildSelect(meta.config_backups||[],'',()=>{},true,false);backupSelect.setAttribute('aria-label','Settings backup');backupRow.appendChild(backupSelect);
+const restoreBtn=document.createElement('button');restoreBtn.className='secondary';restoreBtn.textContent='Restore selected backup';restoreBtn.disabled=!(meta.config_backups||[]).length;
+restoreBtn.onclick=()=>{if(backupSelect.value&&window.confirm(`Restore settings from ${backupSelect.value}? Current settings will be backed up first.`))callAction('restore_backup',{name:backupSelect.value})};backupRow.appendChild(restoreBtn);recovery.appendChild(backupRow);tab.appendChild(recovery);
 const profiles=createSection('Profiles');
 const nameRow=document.createElement('div');nameRow.className='inline-row';const nameInput=document.createElement('input');nameInput.type='text';nameInput.value=config.active_profile_name||'default';
 nameInput.setAttribute('aria-label','Profile name');const saveBtn=document.createElement('button');saveBtn.textContent='Save profile';saveBtn.onclick=()=>callAction('save_profile',{name:nameInput.value});nameRow.appendChild(nameInput);nameRow.appendChild(saveBtn);profiles.appendChild(nameRow);
@@ -59,6 +70,7 @@ const appSection=createSection('Appearance'),grid=document.createElement('div');
 addField(grid,'Font family',()=>buildSelect(meta.available_fonts,config.font_family,e=>{config.font_family=e.target.value}));
 addField(grid,'Global text size',()=>buildInput('number',config.text_scale_multiplier,e=>{config.text_scale_multiplier=parseFloat(e.target.value)||1.0}));
 addField(grid,'Background dimming',()=>buildInput('number',config.background_opacity,e=>{config.background_opacity=parseFloat(e.target.value)||0.0}));
+addField(grid,'Hide widget outlines',()=>buildInput('checkbox',config.hide_widget_outlines||false,e=>{config.hide_widget_outlines=e.target.checked}));
 addField(grid,'Text color',()=>{const i=document.createElement('input');i.type='color';i.value=rgbToHex(config.text_color);i.oninput=e=>{config.text_color=hexToRgb(e.target.value);setDirty()};return i});
 addField(grid,'Shadow color',()=>{const i=document.createElement('input');i.type='color';i.value=rgbToHex(config.text_shadow_color);i.oninput=e=>{config.text_shadow_color=hexToRgb(e.target.value);setDirty()};return i});
 addField(grid,'Background color',()=>{const i=document.createElement('input');i.type='color';i.value=rgbToHex(config.background_color);i.oninput=e=>{config.background_color=hexToRgb(e.target.value);setDirty()};return i});
@@ -75,6 +87,9 @@ const templates=createSection('Templates');
 const applyRow=document.createElement('div');applyRow.className='inline-row';const templateSelect=buildSelect(meta.templates,'',()=>{},true,false);templateSelect.setAttribute('aria-label','Saved template');const applyBtn=document.createElement('button');applyBtn.textContent='Apply template';applyBtn.onclick=()=>{if(templateSelect.value)callAction('apply_template',{name:templateSelect.value})};applyRow.appendChild(templateSelect);applyRow.appendChild(applyBtn);templates.appendChild(applyRow);
 const saveRow=document.createElement('div');saveRow.className='inline-row';const templateName=document.createElement('input');templateName.type='text';templateName.placeholder='Template name';templateName.setAttribute('aria-label','Template name');const saveTemplateBtn=document.createElement('button');saveTemplateBtn.className='secondary';saveTemplateBtn.textContent='Save as template';saveTemplateBtn.onclick=()=>callAction('save_template',{name:templateName.value});const removeTemplateBtn=document.createElement('button');removeTemplateBtn.className='danger';removeTemplateBtn.textContent='Remove template';removeTemplateBtn.onclick=()=>{if(templateSelect.value)callAction('remove_template',{name:templateSelect.value})};saveRow.appendChild(templateName);saveRow.appendChild(saveTemplateBtn);saveRow.appendChild(removeTemplateBtn);templates.appendChild(saveRow);tab.appendChild(templates);
 const manage=createSection('Add a widget');const addRow=document.createElement('div');addRow.className='inline-row';const widgetTypeSelect=buildSelect(meta.widget_types,'',()=>{},true,false);widgetTypeSelect.setAttribute('aria-label','Widget type');const addBtn=document.createElement('button');addBtn.className='success';addBtn.textContent='Add widget';addBtn.onclick=()=>{if(widgetTypeSelect.value)callAction('add_widget',{widget_type:widgetTypeSelect.value})};addRow.appendChild(widgetTypeSelect);addRow.appendChild(addBtn);manage.appendChild(addRow);tab.appendChild(manage);
+const tools=createSection('Arrange widgets'),bar=document.createElement('div');bar.className='inline-row';
+for(const [label,handler] of [['Undo',()=>undoLayout()],['Redo',()=>redoLayout()],[multiSelect?'Move selection':'Select multiple',()=>{multiSelect=!multiSelect;renderWidgetsTab();setStatus(multiSelect?'Tap widgets to select them, then choose Move selection.':'Drag any selected widget to move the selection together.')}],['Select visible',()=>{selectedNames=new Set(sortedWidgetNames().filter(n=>previewWidgetVisible(n)&&!config.widget_positions[n].locked));multiSelect=false;renderWidgetsTab();renderPreviewWidgets()}],['Clear selection',()=>{selectedNames.clear();renderPreviewWidgets()}]]){const b=document.createElement('button');b.className='secondary';b.textContent=label;b.onclick=handler;bar.appendChild(b)}
+const arrangement=buildSelect([{value:'left',label:'Align left'},{value:'center',label:'Align centers'},{value:'right',label:'Align right'},{value:'top',label:'Align top'},{value:'middle',label:'Align middles'},{value:'bottom',label:'Align bottom'},{value:'space_x',label:'Space horizontally'},{value:'space_y',label:'Space vertically'}],'',e=>{if(e.target.value)arrangePreviewSelection(e.target.value);e.target.value=''},true,false);arrangement.setAttribute('aria-label','Arrange selected widgets');bar.appendChild(arrangement);tools.appendChild(bar);const selectionHelp=document.createElement('p');selectionHelp.className='muted';selectionHelp.textContent='Ctrl+click widgets to select several, then drag any selected widget to move them together. On touch screens, choose Select multiple, tap widgets, then choose Move selection.';tools.appendChild(selectionHelp);tab.appendChild(tools);
 const widgets=createSection('Your widgets'),shell=document.createElement('div');shell.className='widget-editor';widgets.appendChild(shell);
 const widgetNames=sortedWidgetNames();if(!widgetNames.includes(selectedWidgetName))selectedWidgetName=widgetNames[0]||null;
 const nav=document.createElement('div');nav.className='widget-list';
@@ -82,18 +97,23 @@ for(const name of widgetNames){const item=document.createElement('button');item.
 const editor=document.createElement('div');editor.className='widget-properties';shell.appendChild(editor);
 if(selectedWidgetName){const widgetName=selectedWidgetName,settings=config.widget_settings?.[widgetName]||{},layout=config.widget_positions?.[widgetName]||{};
 const header=document.createElement('div');header.className='widget-header';const titleWrap=document.createElement('div');const title=document.createElement('div');title.className='widget-title';title.textContent=humanizeKey(widgetName);titleWrap.appendChild(title);const subtitle=document.createElement('div');subtitle.className='muted';subtitle.textContent=`${widgetName} | ${meta.widget_statuses?.[widgetName]||'Ready'}`;titleWrap.appendChild(subtitle);header.appendChild(titleWrap);
-const headerButtons=document.createElement('div');headerButtons.className='inline-row compact';const renameInput=document.createElement('input');renameInput.type='text';renameInput.value=widgetName;renameInput.setAttribute('aria-label','Widget name');const renameBtn=document.createElement('button');renameBtn.className='secondary';renameBtn.textContent='Rename';renameBtn.onclick=()=>{if(renameInput.value&&renameInput.value!==widgetName)callAction('rename_widget',{old_name:widgetName,new_name:renameInput.value})};const removeBtn=document.createElement('button');removeBtn.className='danger';removeBtn.textContent='Remove';removeBtn.onclick=()=>callAction('remove_widget',{widget_name:widgetName});headerButtons.appendChild(renameInput);headerButtons.appendChild(renameBtn);headerButtons.appendChild(removeBtn);header.appendChild(headerButtons);editor.appendChild(header);
+const headerButtons=document.createElement('div');headerButtons.className='inline-row compact';const renameInput=document.createElement('input');renameInput.type='text';renameInput.value=widgetName;renameInput.setAttribute('aria-label','Widget name');const renameBtn=document.createElement('button');renameBtn.className='secondary';renameBtn.textContent='Rename';renameBtn.onclick=()=>{if(renameInput.value&&renameInput.value!==widgetName)callAction('rename_widget',{old_name:widgetName,new_name:renameInput.value})};const removeBtn=document.createElement('button');removeBtn.className='danger';removeBtn.textContent='Remove';removeBtn.onclick=()=>callAction('remove_widget',{widget_name:widgetName});const refreshBtn=document.createElement('button');refreshBtn.className='secondary';refreshBtn.textContent='Refresh now';refreshBtn.onclick=()=>callAction('refresh_widget',{widget_name:widgetName});headerButtons.appendChild(refreshBtn);headerButtons.appendChild(renameInput);headerButtons.appendChild(renameBtn);headerButtons.appendChild(removeBtn);header.appendChild(headerButtons);editor.appendChild(header);
 const layoutDetails=document.createElement('details');layoutDetails.className='layout-details';const layoutTitle=document.createElement('summary');layoutTitle.textContent='Layout and visibility';layoutDetails.appendChild(layoutTitle);const lg=document.createElement('div');lg.className='grid-2';
 addField(lg,'Anchor',()=>buildSelect(['nw','n','ne','w','center','e','sw','s','se'],layout.anchor||'nw',e=>{config.widget_positions[widgetName].anchor=e.target.value;renderPreviewWidgets()}));
 addField(lg,'Layer',()=>buildInput('number',layout.z??0,e=>{config.widget_positions[widgetName].z=parseInt(e.target.value,10)||0;renderPreviewWidgets()}));
 addField(lg,'Page',()=>buildSelect(meta.layout_pages,layout.page||'default',e=>{config.widget_positions[widgetName].page=e.target.value||'default';renderPreviewWidgets()}));
-addField(lg,'Group',()=>buildInput('text',layout.group||'',e=>{config.widget_positions[widgetName].group=e.target.value}));
+if(widgetName.split('_')[0]==='ical'&&settings.style==='Month Calendar')addField(lg,'Calendar height (% of screen)',()=>buildInput('number',Math.round(previewWidgetRect(widgetName).height*100),e=>{setCalendarPreviewHeight(widgetName,Number(e.target.value));e.target.value=Math.round(previewWidgetRect(widgetName).height*100)}));
+addField(lg,'Fixed text area',()=>buildInput('checkbox',layout.fixed_size||false,e=>{config.widget_positions[widgetName].fixed_size=e.target.checked;config.widget_positions[widgetName].fit_scale_x=1;config.widget_positions[widgetName].fit_scale_y=1}));
+addField(lg,'Area width (%)',()=>buildInput('number',Math.round((layout.width||0.18)*100),e=>{config.widget_positions[widgetName].width=Math.max(2,Math.min(100,Number(e.target.value)||18))/100}));
+addField(lg,'Area height (%)',()=>buildInput('number',Math.round((layout.height||0.08)*100),e=>{config.widget_positions[widgetName].height=Math.max(2,Math.min(100,Number(e.target.value)||8))/100}));
+addField(lg,'Minimum text size before fitting (pt, 0 = automatic)',()=>buildInput('number',settings.minimum_text_size||0,e=>{settings.minimum_text_size=Math.max(0,Math.min(36,Number(e.target.value)||0))}));
+addField(lg,'Group (move together)',()=>buildInput('text',layout.group||'',e=>{config.widget_positions[widgetName].group=e.target.value}));
 addField(lg,'Lock widget',()=>buildInput('checkbox',layout.locked,e=>{config.widget_positions[widgetName].locked=e.target.checked;renderPreviewWidgets()}));
 addField(lg,'Conditional visibility',()=>buildInput('checkbox',layout.visibility_rules?.enabled,e=>{config.widget_positions[widgetName].visibility_rules=config.widget_positions[widgetName].visibility_rules||{};config.widget_positions[widgetName].visibility_rules.enabled=e.target.checked}));
 addField(lg,'Visible from',()=>buildInput('text',layout.visibility_rules?.start_time||'',e=>{config.widget_positions[widgetName].visibility_rules=config.widget_positions[widgetName].visibility_rules||{};config.widget_positions[widgetName].visibility_rules.start_time=e.target.value}));
 addField(lg,'Visible to',()=>buildInput('text',layout.visibility_rules?.end_time||'',e=>{config.widget_positions[widgetName].visibility_rules=config.widget_positions[widgetName].visibility_rules||{};config.widget_positions[widgetName].visibility_rules.end_time=e.target.value}));
 addField(lg,'Days',()=>buildInput('text',(layout.visibility_rules?.days||[]).join(', '),e=>{config.widget_positions[widgetName].visibility_rules=config.widget_positions[widgetName].visibility_rules||{};config.widget_positions[widgetName].visibility_rules.days=e.target.value.split(',').map(v=>v.trim()).filter(Boolean)}));layoutDetails.appendChild(lg);
-const settingsTitle=document.createElement('h3');settingsTitle.textContent='Content';editor.appendChild(settingsTitle);const sg=document.createElement('div');sg.className='grid-2';const isSports=widgetName.split('_')[0]==='sports';if(isSports)editor.appendChild(createSportsEditor(settings,widgetName));for(const key of Object.keys(settings).sort()){if(isSports&&key==='configs')continue;addField(sg,humanizeKey(key),()=>isSports&&key==='style'?buildSelect(['Normal','Ticker'],settings[key],e=>{settings[key]=e.target.value}):createGenericValueEditor(settings[key],newValue=>{config.widget_settings[widgetName][key]=newValue},{forceJson:key==='feeds',key:`${widgetName}.${key}`}))}editor.appendChild(sg);editor.appendChild(layoutDetails)}else{const empty=document.createElement('p');empty.className='empty-state';empty.textContent='Your display has no widgets yet. Choose a widget type above to get started.';editor.appendChild(empty)}
+const settingsTitle=document.createElement('h3');settingsTitle.textContent='Content';editor.appendChild(settingsTitle);const sg=document.createElement('div');sg.className='grid-2';const isSports=widgetName.split('_')[0]==='sports',isCalendar=['ical','dailyagenda','commute'].includes(widgetName.split('_')[0]);if(isSports)editor.appendChild(createSportsEditor(settings,widgetName));if(isCalendar)editor.appendChild(createCalendarEditor(settings,widgetName));for(const key of Object.keys(settings).sort()){if(key==='minimum_text_size'||(isSports&&key==='configs')||(isCalendar&&['feeds','urls'].includes(key)))continue;if(key==='timezone'){addField(sg,'Timezone',()=>buildSelect([{value:'',label:'Use application timezone'},...(meta.timezones||[])],settings.timezone||'',e=>{settings.timezone=e.target.value}));continue}addField(sg,humanizeKey(key),()=>isSports&&key==='style'?buildSelect(['Normal','Ticker'],settings[key],e=>{settings[key]=e.target.value}):createGenericValueEditor(settings[key],newValue=>{config.widget_settings[widgetName][key]=newValue},{forceJson:key==='feeds',key:`${widgetName}.${key}`}))}editor.appendChild(sg);editor.appendChild(layoutDetails)}else{const empty=document.createElement('p');empty.className='empty-state';empty.textContent='Your display has no widgets yet. Choose a widget type above to get started.';editor.appendChild(empty)}
 tab.appendChild(widgets);
 """
 
@@ -118,6 +138,7 @@ const refresh=document.createElement('button');refresh.className='secondary';ref
 
 DIAGNOSTICS_JS = r"""
 const tab=document.getElementById('tab-diagnostics');tab.innerHTML='';createTabIntro(tab,'System','Keep an eye on your display and widget health.');const section=createSection('Diagnostics');const pre=document.createElement('pre');pre.textContent=(meta.diagnostics_lines||[]).join('\n');section.appendChild(pre);const row=document.createElement('div');row.className='inline-row';row.style.marginTop='16px';const refreshBtn=document.createElement('button');refreshBtn.className='secondary';refreshBtn.textContent='Refresh diagnostics';refreshBtn.onclick=()=>loadState();row.appendChild(refreshBtn);section.appendChild(row);tab.appendChild(section);
+const release=createSection(`What's new in ${meta.version||'this version'}`);const notes=document.createElement('ul');for(const note of meta.release_notes||[]){const item=document.createElement('li');item.textContent=note;notes.appendChild(item)}release.appendChild(notes);tab.appendChild(release);
 """
 
 HTML_TEMPLATE = r"""
@@ -131,8 +152,8 @@ header{display:flex;justify-content:space-between;align-items:center;gap:20px;pa
 .brand{display:flex;flex-direction:column;gap:2px;min-width:0}.brand strong{font-size:1.1875rem;letter-spacing:-.5px;font-weight:650}.brand span{color:var(--muted);font-size:.8125rem}
 #container{flex:1;display:grid;grid-template-columns:minmax(300px,1fr) minmax(560px,1fr);min-height:0}
 #preview-pane{position:relative;min-width:0;overflow:hidden;background:#09090b;display:flex;align-items:center;justify-content:center;border-right:1px solid var(--line)}
-#preview-img{width:100%;height:100%;max-width:100%;max-height:100%;object-fit:contain}#overlay{position:absolute;pointer-events:none}
-.widget-box{position:absolute;display:flex;align-items:center;justify-content:center;min-width:28px;min-height:28px;padding:5px 9px;border:1px solid #74b8ff;border-radius:7px;background:rgba(0,74,151,.65);color:#fff;font-size:.75rem;cursor:move;pointer-events:auto;user-select:none;overflow:hidden;white-space:nowrap;touch-action:none}
+#preview-img{width:100%;height:100%;max-width:100%;max-height:100%;object-fit:contain}#overlay{position:absolute;pointer-events:auto}
+.resize-handle{position:absolute;right:0;bottom:0;width:28px;height:28px;min-height:28px!important;padding:0!important;cursor:nwse-resize;border:0;border-radius:5px;background:#0066cc;color:white;touch-action:none}.widget-box.blocked{border:3px solid #ff825f}.widget-box{position:absolute;display:flex;align-items:center;justify-content:center;min-width:0;min-height:0;padding:0;border:1px solid #74b8ff;border-radius:7px;background:rgba(0,74,151,.65);color:#fff;font-size:.75rem;cursor:move;pointer-events:auto;user-select:none;overflow:hidden;white-space:nowrap;touch-action:none}
 .widget-box.locked{cursor:default;border-style:dashed;border-color:#f0c674;background:rgba(86,60,16,.75)}.widget-box.active{border:2px solid #fff;background:rgba(0,74,151,.85)}.widget-box:focus-visible{outline:3px solid #fff;outline-offset:3px}
 .preview-note{position:absolute;left:24px;bottom:22px;right:24px;color:#ededf3;font-size:.8125rem;pointer-events:none;line-height:1.6;text-align:center}.preview-note span{display:inline-block;background:rgba(28,28,31,.94);border:1px solid #55555e;border-radius:10px;padding:10px 16px;box-shadow:0 4px 16px #0003}
 .preview-error{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:36px;text-align:center;color:#d9d9e1;background:#161618}.preview-error[hidden]{display:none}
@@ -163,7 +184,7 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;b
 @media(prefers-contrast:more){:root{--line:var(--control-line);--muted:var(--text);--selection-line:var(--accent-text)}button{border-color:currentColor}}
 @media(forced-colors:active){.tab-btn.active,.widget-nav-item.selected{outline:2px solid Highlight;outline-offset:-2px}.widget-box{background:Canvas;color:CanvasText}.widget-box.active{outline:2px solid Highlight}}
 </style></head><body>
-<header><div class="brand"><strong>Magic Mirror</strong><span>Your display, just the way you like it.</span></div><div class="inline-row header-actions"><button id="start-stream-btn" class="secondary" onclick="startStream()">Live preview</button><button id="stop-stream-btn" class="secondary" onclick="stopStream()" style="display:none">Stop preview</button><button class="secondary" onclick="refreshPreview()">Refresh preview</button><button id="fullscreen-open" class="secondary" onclick="openFullscreen()">Full screen</button></div></header>
+<header><div class="brand"><strong>Magic Mirror</strong><span id="app-version">Your display, just the way you like it.</span></div><div class="inline-row header-actions"><button id="start-stream-btn" class="secondary" onclick="startStream()">Live preview</button><button id="stop-stream-btn" class="secondary" onclick="stopStream()" style="display:none">Stop preview</button><button class="secondary" onclick="refreshPreview()">Refresh preview</button><button id="fullscreen-open" class="secondary" onclick="openFullscreen()">Full screen</button></div></header>
 <div id="container">
   <div id="preview-pane">
     <img id="preview-img" src="/api/preview" alt="Current Magic Mirror display">
@@ -195,6 +216,13 @@ const THEME_PRESETS=__THEME_PRESETS__,ACCESSIBILITY_PRESETS=__ACCESSIBILITY_PRES
 const SPORTS_LEAGUES=[{value:'nfl',label:'NFL'},{value:'nba',label:'NBA'},{value:'mlb',label:'MLB'},{value:'nhl',label:'NHL'},{value:'ncaaf',label:'College football'},{value:'ncaamb',label:'College basketball'}];
 let state=null,config={},meta={},draggedEl=null,dragState=null,streamInterval=null,fullscreenInterval=null,activeTab='general',selectedWidgetName=null,dirty=false,busy=false,fieldId=0;
 const invalidDrafts=new Map();
+let previewRects={},selectedNames=new Set(),layoutUndo=[],layoutRedo=[],multiSelect=false;
+function layoutSnapshot(){return JSON.parse(JSON.stringify({positions:config.widget_positions||{},rects:previewRects}))}
+function recordLayout(before){if(JSON.stringify(before)===JSON.stringify(layoutSnapshot()))return;layoutUndo.push(before);if(layoutUndo.length>50)layoutUndo.shift();layoutRedo=[]}
+function restoreLayout(snapshot){config.widget_positions=JSON.parse(JSON.stringify(snapshot.positions));previewRects=JSON.parse(JSON.stringify(snapshot.rects));setDirty();renderPreviewWidgets()}
+function undoLayout(){if(busy||draggedEl||!layoutUndo.length)return;layoutRedo.push(layoutSnapshot());restoreLayout(layoutUndo.pop())}
+function redoLayout(){if(busy||draggedEl||!layoutRedo.length)return;layoutUndo.push(layoutSnapshot());restoreLayout(layoutRedo.pop())}
+
 const img=document.getElementById('preview-img'),overlay=document.getElementById('overlay');
 function setStatus(message,error=false){
   const status=document.getElementById('status');status.textContent=message||'';status.style.color=error?'var(--danger)':'var(--muted)';
@@ -218,7 +246,8 @@ async function fetchJson(url,options={}){
 async function loadState({replaceConfig=false}={}){
   try{
     const next=await fetchJson('/api/state');state=next;meta=next.meta;
-    if(replaceConfig||!dirty){config=next.config;invalidDrafts.clear();setDirty(false)}
+    if(replaceConfig||!dirty){config=next.config;previewRects={};invalidDrafts.clear();setDirty(false)}
+    const versionLabel=document.getElementById("app-version");if(versionLabel)versionLabel.textContent=`Version ${meta.version||""}`;
     renderAll();return true;
   }catch(error){setStatus(`Could not load settings: ${error.message}`,true);return false}
 }
@@ -241,6 +270,7 @@ async function callAction(action,payload={}){
   setBusy(true);setStatus('Updating your display…');
   try{
     const result=await fetchJson('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,payload})});
+    if(action!=='refresh_widget'){layoutUndo=[];layoutRedo=[];selectedNames.clear()}
     const refreshed=await loadState({replaceConfig:true});
     if(refreshed)setStatus(result.message||'Display updated.');
     refreshPreview();return true;
@@ -287,43 +317,186 @@ function resizeOverlay(){
   if(!streamInterval&&!draggedEl)renderPreviewWidgets();
 }
 function sortedWidgetNames(){return Object.keys(config.widget_positions||{}).sort((a,b)=>((config.widget_positions[a]?.z||0)-(config.widget_positions[b]?.z||0))||a.localeCompare(b))}
+function previewWidgetRect(name){
+  if(previewRects[name])return {...previewRects[name]};
+  const position=config.widget_positions[name],snapshot=meta.widget_bounds;
+  const measured=snapshot?.page===(config.active_page||'default')?snapshot.widgets?.[name]:null;
+  if(measured&&measured.position.anchor===(position.anchor||'nw'))return {
+    x:measured.x+(position.x||0)-measured.position.x,y:measured.y+(position.y||0)-measured.position.y,
+    width:measured.width,height:measured.height
+  };
+  const anchor=position.anchor||'nw',width=position.width||0.18,height=position.height||0.08;
+  const ax=['ne','e','se'].includes(anchor)?1:['nw','w','sw'].includes(anchor)?0:0.5;
+  const ay=['sw','s','se'].includes(anchor)?1:['nw','n','ne'].includes(anchor)?0:0.5;
+  return {x:(position.x||0)-ax*width,y:(position.y||0)-ay*height,width,height};
+}
+function previewWidgetVisible(name){
+  if((config.widget_positions[name].page||'default')!==(config.active_page||'default'))return false;
+  const snapshot=meta.widget_bounds;
+  return !snapshot||snapshot.page!==(config.active_page||'default')||!!snapshot.widgets?.[name];
+}
+function movePreviewWidget(name,x,y){
+  const position=config.widget_positions[name],rect=previewWidgetRect(name);
+  rect.x+=x-(position.x||0);rect.y+=y-(position.y||0);
+  if(rect.x<0||rect.y<0||rect.x+rect.width>1||rect.y+rect.height>1)return false;
+  for(const other of sortedWidgetNames()){
+    if(other===name||!previewWidgetVisible(other))continue;
+    const obstacle=previewWidgetRect(other);
+    if(rect.x<obstacle.x+obstacle.width&&rect.x+rect.width>obstacle.x&&rect.y<obstacle.y+obstacle.height&&rect.y+rect.height>obstacle.y)return false;
+  }
+  position.x=x;position.y=y;if(previewRects[name])previewRects[name]=rect;setDirty();return true;
+}
+function positionPreviewElement(element,name){
+  const rect=previewWidgetRect(name);
+  element.style.left=`${rect.x*100}%`;element.style.top=`${rect.y*100}%`;
+  element.style.width=`${rect.width*100}%`;element.style.height=`${rect.height*100}%`;
+}
+function rectFits(name,rect,others=null,excluded=new Set()){
+  if(rect.x<-1e-8||rect.y<-1e-8||rect.x+rect.width>1+1e-8||rect.y+rect.height>1+1e-8)return false;
+  for(const other of sortedWidgetNames()){
+    if(other===name||excluded.has(other)||!previewWidgetVisible(other))continue;const obstacle=others?.[other]||previewWidgetRect(other);
+    const gapX=12/(meta.widget_bounds?.width||1000),gapY=12/(meta.widget_bounds?.height||500);
+    if(rect.x<obstacle.x+obstacle.width+gapX-1e-8&&rect.x+rect.width>obstacle.x-gapX+1e-8&&rect.y<obstacle.y+obstacle.height+gapY-1e-8&&rect.y+rect.height>obstacle.y-gapY+1e-8)return false;
+  }return true;
+}
+function calendarResizeRect(name,start,width,height){
+  const screen=meta.widget_bounds||{width:1000,height:500};
+  width=Math.max(Math.min(140/screen.width,start.width),Math.min(1,width));
+  height=Math.max(Math.min(100/screen.height,start.height),Math.min(1,height));
+  const rectangle=amount=>({...start,width:start.width+(width-start.width)*amount,height:start.height+(height-start.height)*amount});
+  let amount=1,blocked=!rectFits(name,rectangle(1));
+  if(blocked){let low=0,high=1;for(let i=0;i<24;i++){const middle=(low+high)/2;if(rectFits(name,rectangle(middle)))low=middle;else high=middle}amount=low}
+  return {rect:rectangle(amount),blocked};
+}
+function setCalendarPreviewHeight(name,percent){
+  if(!Number.isFinite(percent)||config.widget_positions[name].locked)return;
+  const before=layoutSnapshot(),start=previewWidgetRect(name),result=calendarResizeRect(name,start,start.width,Math.max(10,Math.min(100,percent))/100);
+  freezePreviewLayout();applyPreviewRect(name,result.rect);recordLayout(before);setDirty();renderPreviewWidgets();
+  setStatus(result.blocked?'Height stopped at another widget or the screen edge.':'Calendar height changed. Save when ready.',result.blocked);
+}
+function applyPreviewRect(name,rect){
+  const position=config.widget_positions[name],measured=meta.widget_bounds?.widgets?.[name],old=previewWidgetRect(name);
+  if(measured?.raw_width&&measured.position.anchor===(position.anchor||'nw')){
+    position.x=measured.position.x+rect.x-measured.raw_x;position.y=measured.position.y+rect.y-measured.raw_y;
+    position.fit_scale_x=rect.width/measured.raw_width;position.fit_scale_y=rect.height/measured.raw_height;
+  }else{position.x+=(rect.x-old.x);position.y+=(rect.y-old.y)}
+  previewRects[name]={...rect};
+}
+function freezePreviewLayout(){for(const name of sortedWidgetNames())if(previewWidgetVisible(name))applyPreviewRect(name,previewWidgetRect(name))}
+function showGuides(guides=[]){
+  for(const node of Array.from(overlay.querySelectorAll('.alignment-guide')))node.remove();
+  for(const guide of guides){const line=document.createElement('div');line.className='alignment-guide';line.style.position='absolute';line.style.pointerEvents='none';line.style.background='#f6b84c';line.style.zIndex='10000';
+    if(guide.axis==='x'){line.style.left=`${guide.value*100}%`;line.style.top='0';line.style.width='1px';line.style.height='100%'}else{line.style.top=`${guide.value*100}%`;line.style.left='0';line.style.height='1px';line.style.width='100%'}overlay.appendChild(line)}
+}
+function guidedPreviewRect(name,rect,excluded=new Set([name])){
+  const guides=[],viewport=overlay.getBoundingClientRect();rect={...rect};
+  for(const axis of ['x','y']){const size=axis==='x'?'width':'height',targets=[0,0.5,1];
+    for(const other of sortedWidgetNames())if(!excluded.has(other)&&previewWidgetVisible(other)){const r=previewWidgetRect(other);targets.push(r[axis],r[axis]+r[size]/2,r[axis]+r[size])}
+    let nearest=null;for(const target of targets)for(const offset of [0,rect[size]/2,rect[size]]){const distance=target-rect[axis]-offset;if(!nearest||Math.abs(distance)<Math.abs(nearest.distance))nearest={distance,target}}
+    if(nearest&&Math.abs(nearest.distance)<=6/Math.max(1,viewport[size])){rect[axis]+=nearest.distance;guides.push({axis,value:nearest.target})}
+  }return {rect,guides};
+}
+function movableSelection(name,includeGroups=true){
+  if(!selectedNames.has(name))selectedNames=new Set([name]);
+  selectedNames=new Set([...selectedNames].filter(n=>config.widget_positions[n]&&!config.widget_positions[n].locked&&previewWidgetVisible(n)));
+  if(includeGroups){
+    const groups=new Set([...selectedNames].map(n=>(config.widget_positions[n].group||'').trim()).filter(Boolean));
+    for(const n of sortedWidgetNames())if(previewWidgetVisible(n)&&!config.widget_positions[n].locked&&groups.has((config.widget_positions[n].group||'').trim()))selectedNames.add(n);
+  }
+  return Object.fromEntries([...selectedNames].map(n=>[n,{...previewWidgetRect(n)}]));
+}
+function movePreviewSelection(starts,dx,dy,{snap=false,clamp=false}={}){
+  const names=Object.keys(starts),excluded=new Set(names);if(!names.length)return {blocked:false,guides:[]};
+  const left=Math.min(...names.map(n=>starts[n].x)),top=Math.min(...names.map(n=>starts[n].y));
+  const width=Math.max(...names.map(n=>starts[n].x+starts[n].width))-left,height=Math.max(...names.map(n=>starts[n].y+starts[n].height))-top;
+  if(snap&&config.snap_to_grid){const grid=config.grid_size||0.01;dx=Math.round(dx/grid)*grid;dy=Math.round(dy/grid)*grid}
+  let bounds={x:left+dx,y:top+dy,width,height},guides=[];
+  if(clamp){bounds.x=Math.max(0,Math.min(1-width,bounds.x));bounds.y=Math.max(0,Math.min(1-height,bounds.y))}
+  if(snap){const guided=guidedPreviewRect(names[0],bounds,excluded);bounds=guided.rect;guides=guided.guides}
+  const rects=Object.fromEntries(names.map(n=>[n,{...starts[n],x:starts[n].x+bounds.x-left,y:starts[n].y+bounds.y-top}]));
+  if(!names.every(n=>rectFits(n,rects[n],null,excluded)))return {blocked:true,guides:[]};
+  if(names.some(n=>{const current=previewWidgetRect(n);return Math.abs(rects[n].x-current.x)>1e-8||Math.abs(rects[n].y-current.y)>1e-8})){
+    freezePreviewLayout();for(const n of names)applyPreviewRect(n,rects[n]);setDirty();
+  }
+  return {blocked:false,guides};
+}
+function updatePreviewSelectionElements(blocked=false){
+  for(const element of Array.from(overlay.children))if(element.dataset.name){const name=element.dataset.name;
+    element.classList.toggle('active',selectedNames.has(name));element.classList.toggle('blocked',blocked&&selectedNames.has(name));
+    element.setAttribute('aria-pressed',String(selectedNames.has(name)));positionPreviewElement(element,name);
+  }
+}
+function arrangePreviewSelection(operation){
+  if(busy||draggedEl)return;const names=sortedWidgetNames().filter(n=>selectedNames.has(n)&&previewWidgetVisible(n)&&!config.widget_positions[n].locked);
+  const spacing=operation.startsWith('space'),horizontal=['left','center','right','space_x'].includes(operation),axis=horizontal?'x':'y',size=horizontal?'width':'height';
+  if(names.length<(spacing?3:2)){setStatus(spacing?'Select at least three widgets to space them.':'Select at least two widgets to align them.',true);return}
+  const rects=Object.fromEntries(sortedWidgetNames().filter(previewWidgetVisible).map(n=>[n,previewWidgetRect(n)]));names.sort((a,b)=>rects[a][axis]-rects[b][axis]);
+  const low=Math.min(...names.map(n=>rects[n][axis])),high=Math.max(...names.map(n=>rects[n][axis]+rects[n][size]));
+  const gap=(high-low-names.reduce((sum,n)=>sum+rects[n][size],0))/(names.length-1);let cursor=low;
+  if(spacing&&gap<0){setStatus('There is not enough room to space these widgets.',true);return}
+  for(const name of names){const r=rects[name];r[axis]=spacing?cursor:['left','top'].includes(operation)?low:['right','bottom'].includes(operation)?high-r[size]:(low+high-r[size])/2;cursor+=r[size]+gap}
+  if(!names.every(n=>rectFits(n,rects[n],rects))){setStatus('That arrangement would overlap another widget or leave the screen.',true);return}
+  const before=layoutSnapshot();freezePreviewLayout();for(const name of names)applyPreviewRect(name,rects[name]);recordLayout(before);setDirty();renderPreviewWidgets();setStatus('Selection arranged. Save when ready.');
+}
 function renderPreviewWidgets(){
   overlay.innerHTML='';if(!config.widget_positions||streamInterval)return;
-  const transforms={nw:'',n:'translate(-50%,0)',ne:'translate(-100%,0)',w:'translate(0,-50%)',center:'translate(-50%,-50%)',e:'translate(-100%,-50%)',sw:'translate(0,-100%)',s:'translate(-50%,-100%)',se:'translate(-100%,-100%)'};
   for(const name of sortedWidgetNames()){
-    const position=config.widget_positions[name];if((position.page||'default')!==(config.active_page||'default'))continue;
-    const element=document.createElement('div');element.className='widget-box';element.classList.toggle('locked',!!position.locked);element.classList.toggle('active',name===selectedWidgetName);
-    element.textContent=humanizeKey(name);element.dataset.name=name;element.tabIndex=0;element.setAttribute('role','button');element.setAttribute('aria-label',`${humanizeKey(name)}${position.locked?', locked':', use arrow keys to move; Enter to edit'}`);
-    element.style.left=`${(position.x||0)*100}%`;element.style.top=`${(position.y||0)*100}%`;element.style.width=`${(position.width||0.18)*overlay.clientWidth}px`;element.style.height=`${(position.height||0.08)*overlay.clientHeight}px`;element.style.zIndex=String(position.z||0);element.style.transform=transforms[position.anchor]||'';
+    const position=config.widget_positions[name];if(!previewWidgetVisible(name))continue;
+    const element=document.createElement('div');element.className='widget-box';element.classList.toggle('locked',!!position.locked);element.classList.toggle('active',selectedNames.has(name));element.setAttribute('aria-pressed',String(selectedNames.has(name)));
+    const label=document.createElement('span');label.textContent=humanizeKey(name);element.appendChild(label);element.dataset.name=name;element.tabIndex=0;element.setAttribute('role','button');element.setAttribute('aria-label',`${humanizeKey(name)}${position.locked?', locked':', use arrow keys to move; Enter to edit'}`);
+    positionPreviewElement(element,name);element.style.zIndex=String(position.z||0);
     element.onpointerdown=startDrag;element.onkeydown=event=>{
       if(busy)return;
-      if(event.key==='Enter'||event.key===' '){event.preventDefault();selectedWidgetName=name;switchTab('widgets');renderPreviewWidgets();document.getElementById('nav-widgets').focus();return}
+      if(event.key==='Enter'||event.key===' '){event.preventDefault();selectedWidgetName=name;selectedNames=new Set([name]);switchTab('widgets');renderPreviewWidgets();document.getElementById('nav-widgets').focus();return}
       if(position.locked||!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key))return;
-      event.preventDefault();const step=event.shiftKey?0.05:0.01;
-      position.x=Math.max(0,Math.min(1,(position.x||0)+(event.key==='ArrowRight'?step:event.key==='ArrowLeft'?-step:0)));
-      position.y=Math.max(0,Math.min(1,(position.y||0)+(event.key==='ArrowDown'?step:event.key==='ArrowUp'?-step:0)));
-      element.style.left=`${position.x*100}%`;element.style.top=`${position.y*100}%`;setDirty();
-    };overlay.appendChild(element);
+      event.preventDefault();const before=layoutSnapshot(),step=event.shiftKey?10:1,viewport=overlay.getBoundingClientRect();
+      const dx=(event.key==='ArrowRight'?step:event.key==='ArrowLeft'?-step:0)/Math.max(1,viewport.width);
+      const dy=(event.key==='ArrowDown'?step:event.key==='ArrowUp'?-step:0)/Math.max(1,viewport.height);
+      const result=movePreviewSelection(movableSelection(name),dx,dy);updatePreviewSelectionElements(result.blocked);
+      if(!result.blocked)recordLayout(before);else setStatus('Another widget or the screen edge is in the way.',true);
+    };
+    if(!position.locked&&meta.widget_bounds?.widgets?.[name]?.raw_width){const handle=document.createElement('button');handle.className='resize-handle';handle.textContent='↘';handle.setAttribute('aria-label',`Resize ${humanizeKey(name)}`);handle.onpointerdown=event=>{event.stopPropagation();startDrag({...event,button:event.button,currentTarget:element,clientX:event.clientX,clientY:event.clientY,pointerId:event.pointerId,preventDefault:()=>event.preventDefault(),resize:true})};element.appendChild(handle)}
+    overlay.appendChild(element);
   }
 }
 function startDrag(event){
   if(busy||event.button!==0)return;const name=event.currentTarget.dataset.name,position=config.widget_positions[name];
-  selectedWidgetName=name;if(activeTab==='widgets')renderWidgetsTab();
-  if(position.locked)return;
-  draggedEl=event.currentTarget;draggedEl.classList.add('active');draggedEl.focus();
-  const rect=overlay.getBoundingClientRect();dragState={pointerId:event.pointerId,startX:event.clientX,startY:event.clientY,x:position.x||0,y:position.y||0,width:rect.width,height:rect.height};
+  selectedWidgetName=name;
+  if(position.locked){if(activeTab==='widgets')renderWidgetsTab();return}
+  if(!event.resize&&(multiSelect||event.ctrlKey||event.metaKey)){if(selectedNames.has(name))selectedNames.delete(name);else selectedNames.add(name);updatePreviewSelectionElements();event.currentTarget.focus();event.preventDefault();return}
+  if(event.resize)selectedNames=new Set([name]);const starts=movableSelection(name,!event.resize);
+  draggedEl=event.currentTarget;updatePreviewSelectionElements();draggedEl.focus();
+  const rect=overlay.getBoundingClientRect();dragState={pointerId:event.pointerId,startX:event.clientX,startY:event.clientY,x:position.x||0,y:position.y||0,width:rect.width,height:rect.height,resize:!!event.resize,startRect:previewWidgetRect(name),starts,before:layoutSnapshot(),wasDirty:dirty};
   draggedEl.setPointerCapture?.(event.pointerId);event.preventDefault();
 }
-document.addEventListener('pointermove',event=>{
+function updateDrag(event){
   if(!draggedEl||event.pointerId!==dragState.pointerId||!dragState.width||!dragState.height)return;
-  const position=config.widget_positions[draggedEl.dataset.name];
-  let x=dragState.x+(event.clientX-dragState.startX)/dragState.width,y=dragState.y+(event.clientY-dragState.startY)/dragState.height;
-  if(config.snap_to_grid){x=Math.round(x*100)/100;y=Math.round(y*100)/100}
-  x=Math.max(0,Math.min(1,x));y=Math.max(0,Math.min(1,y));
-  if(position.x!==x||position.y!==y){position.x=x;position.y=y;draggedEl.style.left=`${x*100}%`;draggedEl.style.top=`${y*100}%`;setDirty()}
-});
-function endDrag(event){if(!draggedEl||event.pointerId!==dragState.pointerId)return;const name=draggedEl.dataset.name;draggedEl=null;dragState=null;renderPreviewWidgets();Array.from(overlay.children).find(element=>element.dataset.name===name)?.focus()}
-document.addEventListener('pointerup',endDrag);document.addEventListener('pointercancel',endDrag);
+  const name=draggedEl.dataset.name,start=dragState.startRect,dx=(event.clientX-dragState.startX)/dragState.width,dy=(event.clientY-dragState.startY)/dragState.height;
+  if(dx===0&&dy===0&&JSON.stringify(layoutSnapshot())===JSON.stringify(dragState.before))return;
+  let blocked=false,guides=[];
+  if(dragState.resize){
+    const ticker=config.widget_settings?.[name]?.style==='Ticker',w=start.width*dragState.width,h=start.height*dragState.height;
+    const deltaX=event.clientX-dragState.startX,deltaY=event.clientY-dragState.startY;
+    if(name.split('_')[0]==='ical'&&config.widget_settings?.[name]?.style==='Month Calendar'){
+      const resized=calendarResizeRect(name,start,start.width+dx,start.height+dy);blocked=resized.blocked;
+      freezePreviewLayout();applyPreviewRect(name,resized.rect);setDirty();
+    }else{
+    let ratio=Math.max(0.5,Math.min(3,1+(ticker?deltaY/h:(deltaX*w+deltaY*h)/(w*w+h*h))));
+    const measured=meta.widget_bounds.widgets[name];ratio=Math.min(ratio,4*measured.raw_height/start.height,ticker?Infinity:4*measured.raw_width/start.width);
+    const rectangle=r=>({...start,width:ticker?start.width:start.width*r,height:start.height*r});
+    if(!rectFits(name,rectangle(ratio))){blocked=true;let low=1,high=ratio;for(let i=0;i<24;i++){const middle=(low+high)/2;if(rectFits(name,rectangle(middle)))low=middle;else high=middle}ratio=low}
+    if(Math.abs(ratio-1)>1e-8||JSON.stringify(layoutSnapshot())!==JSON.stringify(dragState.before)){freezePreviewLayout();applyPreviewRect(name,rectangle(ratio));setDirty()}
+    }
+  }else{
+    const result=movePreviewSelection(dragState.starts,dx,dy,{snap:true,clamp:true});blocked=result.blocked;guides=result.guides;
+  }
+  updatePreviewSelectionElements(blocked);document.getElementById('preview-hint').textContent=blocked?'Stopped at another widget or the screen edge.':'Release to keep the change · Esc to cancel';showGuides(guides);positionPreviewElement(draggedEl,name);
+}
+overlay.onpointerdown=event=>{if(event.target===overlay&&!draggedEl){selectedNames.clear();renderPreviewWidgets()}};
+document.addEventListener('pointermove',updateDrag);
+function endDrag(event){if(!draggedEl||event.pointerId!==dragState.pointerId)return;if(Number.isFinite(event.clientX))updateDrag(event);const name=draggedEl.dataset.name;recordLayout(dragState.before);draggedEl=null;dragState=null;if(activeTab==='widgets')renderWidgetsTab();renderPreviewWidgets();Array.from(overlay.children).find(element=>element.dataset.name===name)?.focus();document.getElementById('preview-hint').textContent='Ctrl+click to select several · Drag selection together · Corner to resize'}
+function cancelDrag(){if(!draggedEl)return;const before=dragState.before,wasDirty=dragState.wasDirty;draggedEl=null;dragState=null;restoreLayout(before);setDirty(wasDirty);document.getElementById('preview-hint').textContent='Change canceled.'}
+document.addEventListener('pointerup',endDrag);document.addEventListener('pointercancel',cancelDrag);
 function createTabIntro(tab,title,description){const intro=document.createElement('div');intro.className='tab-intro';const heading=document.createElement('h1');heading.textContent=title;const detail=document.createElement('p');detail.textContent=description;intro.appendChild(heading);intro.appendChild(detail);tab.appendChild(intro)}
 function createSection(title){const section=document.createElement('div');section.className='section';const heading=document.createElement('h2');heading.textContent=title;section.appendChild(heading);return section}
 function addField(container,label,builder){
@@ -360,6 +533,21 @@ function createGenericValueEditor(value,onChange,options={}){
   if(typeof value==='boolean')return buildInput('checkbox',value,event=>onChange(event.target.checked));
   if(typeof value==='number')return buildInput('number',value,event=>onChange(Number(event.target.value)));
   return buildInput('text',value??'',event=>onChange(event.target.value));
+}
+function createCalendarEditor(settings,widgetName){
+  const editor=document.createElement('div'),feeds=Array.isArray(settings.feeds)?settings.feeds:(settings.urls||[]).map((url,index)=>typeof url==='object'?{...url}:{url,name:'',color:'',_source_index:index});
+  const useFeeds=Array.isArray(settings.feeds)||(!settings.urls&&widgetName.split('_')[0]==='ical');
+  const commit=()=>{if(useFeeds)settings.feeds=feeds;else settings.urls=feeds.map(feed=>({url:feed.url,_source_index:feed._source_index}));setDirty()};
+  const help=document.createElement('p');help.className='helper-text';help.textContent='Add a calendar link, then test it before saving. A configured private link stays hidden. Leave this list empty to reuse your iCal calendars in Agenda or Commute.';editor.appendChild(help);
+  feeds.forEach((feed,index)=>{
+    const row=document.createElement('div');row.className='league-row';
+    if(useFeeds){addField(row,'Calendar name',()=>buildInput('text',feed.name||'',e=>{feed.name=e.target.value;commit()}));addField(row,'Calendar color',()=>{const input=buildInput('color',feed.color||'#7dd3fc',e=>{feed.color=e.target.value;commit()});return input})}
+    addField(row,'Calendar URL',()=>buildInput('text',feed.url||'',e=>{feed.url=e.target.value;commit()},{placeholder:'https://…/calendar.ics'}));
+    const remove=document.createElement('button');remove.className='danger';remove.textContent='Remove calendar';remove.onclick=()=>{feeds.splice(index,1);commit();renderWidgetsTab()};row.appendChild(remove);editor.appendChild(row);
+  });
+  const add=document.createElement('button');add.className='secondary';add.textContent='Add calendar';add.onclick=()=>{feeds.push({name:'',url:'',color:'#7dd3fc'});commit();renderWidgetsTab()};editor.appendChild(add);
+  const test=document.createElement('button');test.className='secondary';test.textContent='Test calendar';const result=document.createElement('p');result.className='helper-text';result.style.whiteSpace='pre-line';result.setAttribute('role','status');
+  test.onclick=async()=>{test.disabled=true;result.textContent='Checking calendars…';try{const data=await fetchJson('/api/calendar-preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({widget_name:widgetName,config})});result.textContent=[data.timezone,...(data.events.length?data.events:['No events in the next 30 days.']),data.warning].filter(Boolean).join('\n')}catch(error){result.textContent=`Could not test calendar: ${error.message}`}finally{test.disabled=false}};editor.appendChild(test);editor.appendChild(result);return editor;
 }
 function createSportsEditor(settings,widgetName){
   const editor=document.createElement('div');editor.className='sports-editor';
@@ -398,8 +586,9 @@ document.querySelector('.tabs').addEventListener('keydown',event=>{
   event.preventDefault();switchTab(tabs[index].dataset.tab);tabs[index].focus();
 });
 document.addEventListener('keydown',event=>{
-  if(event.key==='Escape')closeFullscreen();
+  if(event.key==='Escape'){cancelDrag();closeFullscreen()}
   if(event.key==='Tab'&&!document.getElementById('fullscreen-modal').hidden){event.preventDefault();document.getElementById('fullscreen-close').focus()}
+  if((event.ctrlKey||event.metaKey)&&!event.target.matches('input,textarea,select')){if(event.key.toLowerCase()==='z'){event.preventDefault();event.shiftKey?redoLayout():undoLayout()}if(event.key.toLowerCase()==='y'){event.preventDefault();redoLayout()}}
   if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'){event.preventDefault();saveConfig()}
 });
 setInterval(()=>{if(!document.hidden&&!draggedEl&&!streamInterval&&!fullscreenInterval)refreshPreview()},10000);
@@ -431,30 +620,41 @@ def _redact_config(config):
                 settings[key] = REDACTED_VALUE
 
         widget_type = widget_name.split("_", 1)[0]
-        if widget_type == "ical":
-            for feed in settings.get("feeds", []):
+        if widget_type in {"ical", "dailyagenda", "commute"}:
+            for index, feed in enumerate(settings.get("feeds", [])):
                 if isinstance(feed, dict) and feed.get("url"):
                     feed["url"] = REDACTED_VALUE
-        if widget_type in {"commute", "dailyagenda"} and isinstance(settings.get("urls"), list):
+                    feed["_source_index"] = index
+        if widget_type in {"ical", "commute", "dailyagenda"} and isinstance(settings.get("urls"), list):
             settings["urls"] = [REDACTED_VALUE if url else url for url in settings["urls"]]
     return safe
 
 
 def _restore_redacted_values(incoming, current):
     if incoming == REDACTED_VALUE:
+        if current is None:
+            raise ValueError("The saved calendar changed. Reload settings and try again.")
         return json.loads(json.dumps(current))
     if isinstance(incoming, dict):
         current_dict = current if isinstance(current, dict) else {}
         return {
             key: _restore_redacted_values(value, current_dict.get(key))
-            for key, value in incoming.items()
+            for key, value in incoming.items() if key != "_source_index"
         }
     if isinstance(incoming, list):
         current_list = current if isinstance(current, list) else []
-        return [
-            _restore_redacted_values(value, current_list[index] if index < len(current_list) else None)
-            for index, value in enumerate(incoming)
-        ]
+        restored = []
+        for index, value in enumerate(incoming):
+            source = value.get("_source_index", index) if isinstance(value, dict) else index
+            old = current_list[source] if isinstance(source, int) and 0 <= source < len(current_list) else None
+            if isinstance(value, dict) and "url" in value and isinstance(old, str):
+                # Agenda/Commute URL rows retain their source identity while editing.
+                restored.append(_restore_redacted_values(value["url"], old))
+            elif isinstance(value, dict) and set(value) <= {"url", "_source_index"}:
+                restored.append(_restore_redacted_values(value["url"], old))
+            else:
+                restored.append(_restore_redacted_values(value, old))
+        return restored
     return incoming
 
 
@@ -497,6 +697,11 @@ def _build_state(app):
     return {
         "config": config,
         "meta": {
+            "version": APP_VERSION,
+            "release_notes": RELEASE_NOTES,
+            "config_backups": app.list_config_backups() if hasattr(app, "list_config_backups") else [],
+            "recovery_notice": getattr(app, "recovery_notice", ""),
+            "timezones": pytz.common_timezones,
             "available_fonts": sorted(QFontDatabase.families()),
             "widget_types": [w for w in sorted(WIDGET_CLASSES.keys()) if w not in {"sunrise"}],
             "widget_registry": app.get_widget_registry_summary() if hasattr(app, "get_widget_registry_summary") else {},
@@ -505,6 +710,7 @@ def _build_state(app):
             "current_profile": config.get("active_profile_name", "default"),
             "current_scene": getattr(app, "current_scene_name", ""),
             "layout_pages": app.get_layout_pages(),
+            "widget_bounds": getattr(app, "preview_widget_bounds", {}),
             "widget_statuses": {name: app.get_widget_status(name) for name in config.get("widget_positions", {})},
             "remote_audio_status": app.remote_audio_manager.status() if hasattr(app, "remote_audio_manager") else {},
             "diagnostics_lines": _build_diagnostics(app),
@@ -551,6 +757,15 @@ def _load_profile(app, name):
 
 
 def _handle_action(app, action, payload):
+    if action == "restore_backup":
+        return app.restore_config_backup(payload.get("name", ""))
+    if action == "readable_pages":
+        return app.spread_readable_pages()
+    if action == "undo_layout":
+        app.undo_layout_change()
+        return "Layout change undone."
+    if action == "refresh_widget":
+        return app.refresh_widget(payload.get("widget_name", ""))
     if action == "save_profile":
         return _save_profile(app, payload.get("name"))
     if action == "load_profile":
@@ -700,6 +915,15 @@ class MagicMirrorHandler(BaseHTTPRequestHandler):
             payload = self._read_json_payload()
         except Exception as e:
             self.send_error(400, str(e))
+            return
+        if parsed.path == "/api/calendar-preview":
+            try:
+                draft = self.server.app.call_on_ui_thread(lambda: _restore_redacted_values(payload.get("config", {}), self.server.app.config))
+                validated = self.server.app.normalized_config(draft)
+                result = preview_calendar(validated, payload.get("widget_name", ""))
+                self._send_json(200, result)
+            except Exception:
+                self._send_json(400, {"error": "Check the calendar URL and timezone, then try again."})
             return
         if parsed.path == "/api/config":
             try:

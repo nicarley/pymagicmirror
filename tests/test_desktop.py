@@ -92,10 +92,19 @@ class DesktopRegressionTests(unittest.TestCase):
         dialog = self.settings_dialog()
         style = dialog.widget_settings_area.findChild(QComboBox, "style_combo")
         self.assertFalse(self.window.ticker_timer.isActive())
+
         style.setCurrentText("Ticker")
         self.assertTrue(self.window.ticker_timer.isActive())
         style.setCurrentText("Normal")
         self.assertFalse(self.window.ticker_timer.isActive())
+
+    def test_remote_audio_tab_updates_config(self):
+        dialog = self.settings_dialog()
+        self.assertGreaterEqual(dialog.tabs.indexOf(dialog.remote_audio_tab), 0)
+        with patch.object(self.window.remote_audio_manager, "apply") as apply:
+            dialog.remote_audio_controls["airplay"][0].setChecked(True)
+            self.assertTrue(self.window.config["remote_audio"]["airplay_enabled"])
+            apply.assert_called()
 
     def test_layout_disclosure_hides_and_reveals_its_controls_together(self):
         dialog = self.settings_dialog()
