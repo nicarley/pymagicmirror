@@ -10,6 +10,7 @@ from PySide6.QtGui import QFontDatabase
 
 import pytz
 from app_version import APP_VERSION, RELEASE_NOTES
+from interface_theme import WEB_CSS
 from remote_audio import RECEIVERS
 from widget_layout import WIDGET_GAP
 from widget_manager import WIDGET_CLASSES, preview_calendar
@@ -21,6 +22,7 @@ THEME_PRESETS = {
     "Black Background": {"background_color": [0, 0, 0], "text_color": [240, 240, 240], "text_shadow_color": [0, 0, 0], "background_opacity": 0.35, "text_scale_multiplier": 1.0},
     "High Contrast": {"background_color": [0, 0, 0], "text_color": [255, 255, 0], "text_shadow_color": [0, 0, 0], "background_opacity": 0.25, "text_scale_multiplier": 1.2},
     "Soft Glass": {"background_color": [18, 24, 32], "text_color": [235, 245, 255], "text_shadow_color": [10, 10, 14], "background_opacity": 0.18, "text_scale_multiplier": 1.0},
+    "Studio": {"background_color": [12, 22, 28], "text_color": [232, 241, 238], "text_shadow_color": [0, 0, 0], "background_opacity": 0.15, "text_scale_multiplier": 1.0, "hide_widget_outlines": True, "sharp_text_mode": True},
 }
 
 ACCESSIBILITY_PRESETS = ["Standard", "Large Text", "High Contrast", "Large + High Contrast", "Night Mode", "Matrix Mode"]
@@ -97,21 +99,21 @@ tab.appendChild(presetSection);
 
 WIDGETS_JS = r"""
 const tab=document.getElementById('tab-widgets');tab.innerHTML='';createTabIntro(tab,'Content','Add widgets and arrange the information that matters to you.');
-const templates=createSection('Templates');
+const templates=createDisclosure('Templates');
 const applyRow=document.createElement('div');applyRow.className='inline-row';const templateSelect=buildSelect(meta.templates,'',()=>{},true,false);templateSelect.setAttribute('aria-label','Saved template');const applyBtn=document.createElement('button');applyBtn.textContent='Apply template';applyBtn.onclick=()=>{if(templateSelect.value)callAction('apply_template',{name:templateSelect.value})};applyRow.appendChild(templateSelect);applyRow.appendChild(applyBtn);templates.appendChild(applyRow);
-const saveRow=document.createElement('div');saveRow.className='inline-row';const templateName=document.createElement('input');templateName.type='text';templateName.placeholder='Template name';templateName.setAttribute('aria-label','Template name');const saveTemplateBtn=document.createElement('button');saveTemplateBtn.className='secondary';saveTemplateBtn.textContent='Save as template';saveTemplateBtn.onclick=()=>callAction('save_template',{name:templateName.value});const removeTemplateBtn=document.createElement('button');removeTemplateBtn.className='danger';removeTemplateBtn.textContent='Remove template';removeTemplateBtn.onclick=()=>{if(templateSelect.value)callAction('remove_template',{name:templateSelect.value})};saveRow.appendChild(templateName);saveRow.appendChild(saveTemplateBtn);saveRow.appendChild(removeTemplateBtn);templates.appendChild(saveRow);tab.appendChild(templates);
-const manage=createSection('Add a widget');const addRow=document.createElement('div');addRow.className='inline-row';const widgetTypeSelect=buildSelect(meta.widget_types,'',()=>{},true,false);widgetTypeSelect.setAttribute('aria-label','Widget type');const addBtn=document.createElement('button');addBtn.className='success';addBtn.textContent='Add widget';addBtn.onclick=()=>{if(widgetTypeSelect.value)callAction('add_widget',{widget_type:widgetTypeSelect.value})};addRow.appendChild(widgetTypeSelect);addRow.appendChild(addBtn);manage.appendChild(addRow);tab.appendChild(manage);
-const tools=createSection('Arrange widgets'),bar=document.createElement('div');bar.className='inline-row';
+const saveRow=document.createElement('div');saveRow.className='inline-row';const templateName=document.createElement('input');templateName.type='text';templateName.placeholder='Template name';templateName.setAttribute('aria-label','Template name');const saveTemplateBtn=document.createElement('button');saveTemplateBtn.className='secondary';saveTemplateBtn.textContent='Save as template';saveTemplateBtn.onclick=()=>callAction('save_template',{name:templateName.value});const removeTemplateBtn=document.createElement('button');removeTemplateBtn.className='danger';removeTemplateBtn.textContent='Remove template';removeTemplateBtn.onclick=()=>{if(templateSelect.value)callAction('remove_template',{name:templateSelect.value})};saveRow.appendChild(templateName);saveRow.appendChild(saveTemplateBtn);saveRow.appendChild(removeTemplateBtn);templates.appendChild(saveRow);
+const manage=createSection('Add a widget');const addRow=document.createElement('div');addRow.className='inline-row';const widgetTypeSelect=buildSelect((meta.widget_types||[]).map(type=>({value:type,label:meta.widget_registry?.[type]?.display_name||humanizeKey(type)})),'',()=>{},true,false);widgetTypeSelect.setAttribute('aria-label','Widget type');const addBtn=document.createElement('button');addBtn.className='success';addBtn.textContent='Add widget';addBtn.onclick=()=>{if(widgetTypeSelect.value)callAction('add_widget',{widget_type:widgetTypeSelect.value})};addRow.appendChild(widgetTypeSelect);addRow.appendChild(addBtn);manage.appendChild(addRow);tab.appendChild(manage);
+const tools=createDisclosure('Alignment tools'),bar=document.createElement('div');bar.className='inline-row';
 for(const [label,handler] of [['Undo',()=>undoLayout()],['Redo',()=>redoLayout()],[multiSelect?'Move selection':'Select multiple',()=>{multiSelect=!multiSelect;renderWidgetsTab();setStatus(multiSelect?'Tap widgets to select them, then choose Move selection.':'Drag any selected widget to move the selection together.')}],['Select visible',()=>{selectedNames=new Set(sortedWidgetNames().filter(n=>previewWidgetVisible(n)&&!config.widget_positions[n].locked));multiSelect=false;renderWidgetsTab();renderPreviewWidgets()}],['Clear selection',()=>{selectedNames.clear();renderPreviewWidgets()}]]){const b=document.createElement('button');b.className='secondary';b.textContent=label;b.onclick=handler;bar.appendChild(b)}
-const arrangement=buildSelect([{value:'left',label:'Align left'},{value:'center',label:'Align centers'},{value:'right',label:'Align right'},{value:'top',label:'Align top'},{value:'middle',label:'Align middles'},{value:'bottom',label:'Align bottom'},{value:'space_x',label:'Space horizontally'},{value:'space_y',label:'Space vertically'}],'',e=>{if(e.target.value)arrangePreviewSelection(e.target.value);e.target.value=''},true,false);arrangement.setAttribute('aria-label','Arrange selected widgets');bar.appendChild(arrangement);tools.appendChild(bar);const selectionHelp=document.createElement('p');selectionHelp.className='muted';selectionHelp.textContent='Ctrl+click widgets to select several, then drag any selected widget to move them together. On touch screens, choose Select multiple, tap widgets, then choose Move selection.';tools.appendChild(selectionHelp);tab.appendChild(tools);
+const arrangement=buildSelect([{value:'left',label:'Align left'},{value:'center',label:'Align centers'},{value:'right',label:'Align right'},{value:'top',label:'Align top'},{value:'middle',label:'Align middles'},{value:'bottom',label:'Align bottom'},{value:'space_x',label:'Space horizontally'},{value:'space_y',label:'Space vertically'}],'',e=>{if(e.target.value)arrangePreviewSelection(e.target.value);e.target.value=''},true,false);arrangement.setAttribute('aria-label','Arrange selected widgets');bar.appendChild(arrangement);tools.appendChild(bar);const selectionHelp=document.createElement('p');selectionHelp.className='muted';selectionHelp.textContent='Ctrl+click widgets to select several, then drag any selected widget to move them together. On touch screens, choose Select multiple, tap widgets, then choose Move selection.';tools.appendChild(selectionHelp);
 const widgets=createSection('Your widgets'),shell=document.createElement('div');shell.className='widget-editor';widgets.appendChild(shell);
 const widgetNames=sortedWidgetNames();if(!widgetNames.includes(selectedWidgetName))selectedWidgetName=widgetNames[0]||null;
 const nav=document.createElement('div');nav.className='widget-list';
-for(const name of widgetNames){const item=document.createElement('button');item.className='widget-nav-item secondary';if(name===selectedWidgetName)item.classList.add('selected');item.setAttribute('aria-pressed',String(name===selectedWidgetName));const status=meta.widget_statuses?.[name]||'Ready';item.innerHTML=`<strong>${escapeHtml(humanizeKey(name))}</strong><span>${escapeHtml(status)}</span>`;item.onclick=()=>{selectedWidgetName=name;renderWidgetsTab();renderPreviewWidgets()};nav.appendChild(item)}shell.appendChild(nav);
+for(const name of widgetNames){const item=document.createElement('button');item.className='widget-nav-item secondary';if(name===selectedWidgetName)item.classList.add('selected');item.setAttribute('aria-pressed',String(name===selectedWidgetName));const status=meta.widget_statuses?.[name]||'Ready';item.innerHTML=`<strong>${escapeHtml(widgetLabel(name))}</strong><span>${escapeHtml(status)}</span>`;item.onclick=()=>{selectedWidgetName=name;renderWidgetsTab();renderPreviewWidgets()};nav.appendChild(item)}shell.appendChild(nav);
 const editor=document.createElement('div');editor.className='widget-properties';shell.appendChild(editor);
 if(selectedWidgetName){const widgetName=selectedWidgetName,settings=config.widget_settings?.[widgetName]||{},layout=config.widget_positions?.[widgetName]||{};
-const header=document.createElement('div');header.className='widget-header';const titleWrap=document.createElement('div');const title=document.createElement('div');title.className='widget-title';title.textContent=humanizeKey(widgetName);titleWrap.appendChild(title);const subtitle=document.createElement('div');subtitle.className='muted';subtitle.textContent=`${widgetName} | ${meta.widget_statuses?.[widgetName]||'Ready'}`;titleWrap.appendChild(subtitle);header.appendChild(titleWrap);
-const headerButtons=document.createElement('div');headerButtons.className='inline-row compact';const renameInput=document.createElement('input');renameInput.type='text';renameInput.value=widgetName;renameInput.setAttribute('aria-label','Widget name');const renameBtn=document.createElement('button');renameBtn.className='secondary';renameBtn.textContent='Rename';renameBtn.onclick=()=>{if(renameInput.value&&renameInput.value!==widgetName)callAction('rename_widget',{old_name:widgetName,new_name:renameInput.value})};const removeBtn=document.createElement('button');removeBtn.className='danger';removeBtn.textContent='Remove';removeBtn.onclick=()=>callAction('remove_widget',{widget_name:widgetName});const refreshBtn=document.createElement('button');refreshBtn.className='secondary';refreshBtn.textContent='Refresh now';refreshBtn.onclick=()=>callAction('refresh_widget',{widget_name:widgetName});headerButtons.appendChild(refreshBtn);headerButtons.appendChild(renameInput);headerButtons.appendChild(renameBtn);headerButtons.appendChild(removeBtn);header.appendChild(headerButtons);editor.appendChild(header);
+const header=document.createElement('div');header.className='widget-header';const titleWrap=document.createElement('div');const title=document.createElement('div');title.className='widget-title';title.textContent=widgetLabel(widgetName);titleWrap.appendChild(title);const subtitle=document.createElement('div');subtitle.className='muted';subtitle.textContent=`${widgetName} | ${meta.widget_statuses?.[widgetName]||'Ready'}`;titleWrap.appendChild(subtitle);header.appendChild(titleWrap);
+const headerButtons=document.createElement('div');headerButtons.className='inline-row compact';const renameInput=document.createElement('input');renameInput.type='text';renameInput.value=widgetName;renameInput.setAttribute('aria-label','Widget name');const renameBtn=document.createElement('button');renameBtn.className='secondary';renameBtn.textContent='Rename';renameBtn.onclick=()=>{if(renameInput.value&&renameInput.value!==widgetName)callAction('rename_widget',{old_name:widgetName,new_name:renameInput.value})};const removeBtn=document.createElement('button');removeBtn.className='danger';removeBtn.textContent='Remove';removeBtn.onclick=()=>callAction('remove_widget',{widget_name:widgetName});const refreshBtn=document.createElement('button');refreshBtn.className='secondary';refreshBtn.textContent='Refresh now';refreshBtn.onclick=()=>callAction('refresh_widget',{widget_name:widgetName});headerButtons.appendChild(refreshBtn);headerButtons.appendChild(renameInput);headerButtons.appendChild(renameBtn);headerButtons.appendChild(removeBtn);const actions=document.createElement('details');actions.className='widget-actions';const actionsLabel=document.createElement('summary');actionsLabel.textContent='Widget actions';actions.appendChild(actionsLabel);actions.appendChild(headerButtons);header.appendChild(actions);editor.appendChild(header);
 const layoutDetails=document.createElement('details');layoutDetails.className='layout-details';const layoutTitle=document.createElement('summary');layoutTitle.textContent='Layout and visibility';layoutDetails.appendChild(layoutTitle);const lg=document.createElement('div');lg.className='grid-2';
 addField(lg,'Anchor',()=>buildSelect(['nw','n','ne','w','center','e','sw','s','se'],layout.anchor||'nw',e=>{config.widget_positions[widgetName].anchor=e.target.value;renderPreviewWidgets()}));
 addField(lg,'Layer',()=>buildInput('number',layout.z??0,e=>{config.widget_positions[widgetName].z=parseInt(e.target.value,10)||0;renderPreviewWidgets()}));
@@ -128,7 +130,7 @@ addField(lg,'Visible from',()=>buildInput('text',layout.visibility_rules?.start_
 addField(lg,'Visible to',()=>buildInput('text',layout.visibility_rules?.end_time||'',e=>{config.widget_positions[widgetName].visibility_rules=config.widget_positions[widgetName].visibility_rules||{};config.widget_positions[widgetName].visibility_rules.end_time=e.target.value}));
 addField(lg,'Days',()=>buildInput('text',(layout.visibility_rules?.days||[]).join(', '),e=>{config.widget_positions[widgetName].visibility_rules=config.widget_positions[widgetName].visibility_rules||{};config.widget_positions[widgetName].visibility_rules.days=e.target.value.split(',').map(v=>v.trim()).filter(Boolean)}));layoutDetails.appendChild(lg);
 const settingsTitle=document.createElement('h3');settingsTitle.textContent='Content';editor.appendChild(settingsTitle);const sg=document.createElement('div');sg.className='grid-2';const isSports=widgetName.split('_')[0]==='sports',isCalendar=['ical','dailyagenda','commute'].includes(widgetName.split('_')[0]);if(isSports)editor.appendChild(createSportsEditor(settings,widgetName));if(isCalendar)editor.appendChild(createCalendarEditor(settings,widgetName));for(const key of Object.keys(settings).sort()){if(key==='minimum_text_size'||(isSports&&key==='configs')||(isCalendar&&['feeds','urls'].includes(key)))continue;if(key==='timezone'){addField(sg,'Timezone',()=>buildSelect([{value:'',label:'Use application timezone'},...(meta.timezones||[])],settings.timezone||'',e=>{settings.timezone=e.target.value}));continue}addField(sg,humanizeKey(key),()=>isSports&&key==='style'?buildSelect(['Normal','Ticker'],settings[key],e=>{settings[key]=e.target.value}):createGenericValueEditor(settings[key],newValue=>{config.widget_settings[widgetName][key]=newValue},{forceJson:key==='feeds',key:`${widgetName}.${key}`}))}editor.appendChild(sg);editor.appendChild(layoutDetails)}else{const empty=document.createElement('p');empty.className='empty-state';empty.textContent='Your display has no widgets yet. Choose a widget type above to get started.';editor.appendChild(empty)}
-tab.appendChild(widgets);
+tab.appendChild(widgets);tab.appendChild(tools.parentElement);tab.appendChild(templates.parentElement);
 """
 
 REMOTE_AUDIO_JS = r"""
@@ -163,7 +165,7 @@ const release=createSection(`What's new in ${meta.version||'this version'}`);con
 """
 
 HTML_TEMPLATE = r"""
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MagicMirror Display Manager</title>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MagicMirror · Display Studio</title>
 <style>
 :root{color-scheme:light dark;--bg:#f5f5f7;--panel:#f5f5f7;--panel2:#fff;--panel3:#fafafa;--line:#dedee3;--control-line:#85858e;--text:#1d1d1f;--muted:#62626b;--accent:#0066cc;--accent-hi:#0058b2;--accent-text:#0066cc;--selection:#e8f1fc;--selection-line:#9cbfe7;--button:#e9e9ed;--button-hover:#dddde3;--danger:#b42327;--danger-bg:#fff0f0;--danger-line:#e0b0b2;--warn:#82580a;--focus:#0066cc;--shadow:0 2px 10px rgba(0,0,0,.025)}
 @media(prefers-color-scheme:dark){:root{--bg:#161618;--panel:#1a1a1d;--panel2:#222225;--panel3:#29292d;--line:#3a3a40;--control-line:#797981;--text:#f5f5f7;--muted:#b5b5bf;--accent:#0069d9;--accent-hi:#0063ce;--accent-text:#8ec5ff;--selection:#213550;--selection-line:#527fb4;--button:#333338;--button-hover:#404047;--danger:#ffb1b4;--danger-bg:#402528;--danger-line:#94565d;--warn:#f0c674;--focus:#8ec5ff;--shadow:0 2px 10px rgba(0,0,0,.1)}}
@@ -204,23 +206,32 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;b
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;scroll-behavior:auto!important}}
 @media(prefers-contrast:more){:root{--line:var(--control-line);--muted:var(--text);--selection-line:var(--accent-text)}button{border-color:currentColor}}
 @media(forced-colors:active){.tab-btn.active,.widget-nav-item.selected{outline:2px solid Highlight;outline-offset:-2px}.widget-box{background:Canvas;color:CanvasText}.widget-box.active{outline:2px solid Highlight}}
+__STUDIO_CSS__
 </style></head><body>
-<header><div class="brand"><strong>Magic Mirror</strong><span id="app-version">Your display, just the way you like it.</span></div><div class="inline-row header-actions"><button id="start-stream-btn" class="secondary" onclick="startStream()">Live preview</button><button id="stop-stream-btn" class="secondary" onclick="stopStream()" style="display:none">Stop preview</button><button class="secondary" onclick="refreshPreview()">Refresh preview</button><button id="fullscreen-open" class="secondary" onclick="openFullscreen()">Full screen</button></div></header>
+<header><div class="brand"><div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="15" rx="3"/><path d="M9 22h6M12 18v4M7 7h4v7H7zM14 7h3M14 11h3"/></svg></div><div class="brand-copy"><strong>MagicMirror</strong><span class="brand-kicker">Display Studio</span></div></div><div class="inline-row header-actions"><button id="start-stream-btn" class="secondary" onclick="startStream()">Live preview</button><button id="stop-stream-btn" class="secondary" onclick="stopStream()" style="display:none">Stop preview</button><button class="secondary" onclick="refreshPreview()">Refresh preview</button><button id="fullscreen-open" class="secondary" onclick="openFullscreen()">Full screen</button></div></header>
 <div id="container">
+    <div class="tabs" role="tablist" aria-label="Display settings">
+      <button id="nav-general" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-general" data-tab="general" onclick="switchTab('general')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span>Display</span></button>
+      <button id="nav-appearance" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-appearance" tabindex="-1" data-tab="appearance" onclick="switchTab('appearance')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18M12 7h6M12 12h9M12 17h6"/></svg><span>Style</span></button>
+      <button id="nav-widgets" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-widgets" tabindex="-1" data-tab="widgets" onclick="switchTab('widgets')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 17.5h7M17.5 14v7"/></svg><span>Content</span></button>
+      <button id="nav-remote-audio" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-remote-audio" tabindex="-1" data-tab="remote-audio" onclick="switchTab('remote-audio')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M4 10h4l5-5v14l-5-5H4zM17 8a6 6 0 0 1 0 8M20 5a10 10 0 0 1 0 14"/></svg><span>Audio</span></button>
+      <button id="nav-diagnostics" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-diagnostics" tabindex="-1" data-tab="diagnostics" onclick="switchTab('diagnostics')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span>System</span></button>
+    </div>
+  <main id="preview-workspace" aria-label="Display preview">
+    <div class="workspace-heading"><div><div class="eyebrow">Your workspace</div><h1>Your display</h1><p>A clear view of what matters.</p></div><div class="page-control"><label for="preview-page">Display page</label><select id="preview-page" onchange="selectPreviewPage(this.value);setDirty();renderAll()" disabled><option>Loading…</option></select></div></div>
+    <div class="display-stage">
+
   <div id="preview-pane">
     <img id="preview-img" src="/api/preview" alt="Current Magic Mirror display">
     <div id="preview-error" class="preview-error" role="status" hidden>Preview unavailable. Check that Magic Mirror is running, then refresh the preview.</div>
-    <div id="overlay" aria-label="Widget positions"></div>
+    <div id="overlay" aria-label="Widget positions" hidden></div>
     <div class="preview-note"><span id="preview-hint">Ctrl+click to select several, then drag to move together. Save when you’re ready.</span></div>
   </div>
-  <div id="settings-pane">
-    <div class="tabs" role="tablist" aria-label="Display settings">
-      <button id="nav-general" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-general" data-tab="general" onclick="switchTab('general')">Display</button>
-      <button id="nav-appearance" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-appearance" tabindex="-1" data-tab="appearance" onclick="switchTab('appearance')">Style</button>
-      <button id="nav-widgets" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-widgets" tabindex="-1" data-tab="widgets" onclick="switchTab('widgets')">Content</button>
-      <button id="nav-remote-audio" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-remote-audio" tabindex="-1" data-tab="remote-audio" onclick="switchTab('remote-audio')">Remote Audio</button>
-      <button id="nav-diagnostics" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-diagnostics" tabindex="-1" data-tab="diagnostics" onclick="switchTab('diagnostics')">System</button>
     </div>
+    <div class="preview-toolbar"><div class="mode-switch" role="group" aria-label="Preview mode"><button id="mode-preview" aria-pressed="true" onclick="setPreviewEditing(false)">Preview</button><button id="mode-edit" aria-pressed="false" onclick="setPreviewEditing(true)">Edit layout</button></div><p id="workspace-hint" role="status">Preview updates every 10 seconds.</p></div>
+    <div class="preview-caption"><span id="display-summary">Connecting to your display…</span><span id="app-version"></span></div>
+  </main>
+  <div id="settings-pane">
     <div id="settings-content">
       <div id="tab-general" class="tab-panel active" role="tabpanel" aria-labelledby="nav-general"><span class="muted">Loading settings...</span></div>
       <div id="tab-appearance" class="tab-panel" role="tabpanel" aria-labelledby="nav-appearance"></div>
@@ -237,7 +248,7 @@ const THEME_PRESETS=__THEME_PRESETS__,ACCESSIBILITY_PRESETS=__ACCESSIBILITY_PRES
 const SPORTS_LEAGUES=[{value:'nfl',label:'NFL'},{value:'nba',label:'NBA'},{value:'mlb',label:'MLB'},{value:'nhl',label:'NHL'},{value:'ncaaf',label:'College football'},{value:'ncaamb',label:'College basketball'}];
 let state=null,config={},meta={},draggedEl=null,dragState=null,streamInterval=null,fullscreenInterval=null,activeTab='general',selectedWidgetName=null,dirty=false,busy=false,fieldId=0;
 const invalidDrafts=new Map();
-let previewRects={},selectedNames=new Set(),layoutUndo=[],layoutRedo=[],multiSelect=false;
+let previewRects={},selectedNames=new Set(),layoutUndo=[],layoutRedo=[],multiSelect=false,previewEditing=false;
 function layoutSnapshot(){return JSON.parse(JSON.stringify({positions:config.widget_positions||{},rects:previewRects}))}
 function recordLayout(before){if(JSON.stringify(before)===JSON.stringify(layoutSnapshot()))return;layoutUndo.push(before);if(layoutUndo.length>50)layoutUndo.shift();layoutRedo=[]}
 function restoreLayout(snapshot){config.widget_positions=JSON.parse(JSON.stringify(snapshot.positions));previewRects=JSON.parse(JSON.stringify(snapshot.rects));setDirty();renderPreviewWidgets()}
@@ -245,11 +256,34 @@ function undoLayout(){if(busy||draggedEl||!layoutUndo.length)return;layoutRedo.p
 function redoLayout(){if(busy||draggedEl||!layoutRedo.length)return;layoutUndo.push(layoutSnapshot());restoreLayout(layoutRedo.pop())}
 
 const img=document.getElementById('preview-img'),overlay=document.getElementById('overlay');
+function updatePreviewMode(){
+  overlay.hidden=!previewEditing||!!streamInterval;
+  document.getElementById('mode-preview').setAttribute('aria-pressed',String(!previewEditing));
+  document.getElementById('mode-edit').setAttribute('aria-pressed',String(previewEditing));
+  const displayedPage=meta.active_page??meta.widget_bounds?.page??config.active_page??'default';
+  const pending=(config.active_page||'default')!==displayedPage;
+  document.getElementById('workspace-hint').textContent=pending?'Save changes to display the selected page.':streamInterval?'Live preview · Updates every half second':previewEditing?'Drag to move · Arrow keys to nudge · Corner to resize':'Preview updates every 10 seconds.';
+}
+function setPreviewEditing(value){
+  if(busy)return;
+  cancelDrag();previewEditing=!!value;
+  updatePreviewMode();resizeOverlay();
+}
+function updateWorkspace(){
+  const picker=document.getElementById('preview-page');picker.innerHTML='';
+  for(const page of meta.layout_pages||[config.active_page||'default']){
+    const option=document.createElement('option');option.value=typeof page==='object'?page.value:page;option.textContent=typeof page==='object'?page.label:humanizeKey(page);picker.appendChild(option);
+  }
+  picker.value=config.active_page||'default';picker.disabled=!state||busy;
+  const count=sortedWidgetNames().filter(name=>(config.widget_positions[name].page||'default')===(config.active_page||'default')).length;
+  document.getElementById('display-summary').textContent=`${count} widget${count===1?'':'s'} · ${humanizeKey(config.active_page||'default')}`;
+  updatePreviewMode();
+}
 function setStatus(message,error=false){
   const status=document.getElementById('status');status.textContent=message||'';status.style.color=error?'var(--danger)':'var(--muted)';
 }
 function updateSaveButton(){document.getElementById('save-config-btn').disabled=busy||!state||!dirty}
-function setBusy(value){busy=value;document.getElementById('settings-content').inert=value;document.querySelector('.tabs').inert=value;updateSaveButton()}
+function setBusy(value){busy=value;document.getElementById('settings-content').inert=value;document.querySelector('.tabs').inert=value;document.getElementById('preview-page').disabled=value||!state;updateSaveButton()}
 function setDirty(value=true){
   if(value&&!dirty)setStatus('');
   dirty=value;const indicator=document.getElementById('dirty-indicator');
@@ -258,6 +292,7 @@ function setDirty(value=true){
 function rgbToHex(rgb){if(!Array.isArray(rgb)||rgb.length<3)return'#000000';return'#'+rgb.slice(0,3).map(n=>Math.round(Math.max(0,Math.min(255,Number(n)||0))).toString(16).padStart(2,'0')).join('')}
 function hexToRgb(hex){const match=/^#?([a-f0-9]{2})([a-f0-9]{2})([a-f0-9]{2})$/i.exec(hex||'');return match?match.slice(1).map(v=>parseInt(v,16)):[0,0,0]}
 function humanizeKey(value){return String(value||'').replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase())}
+function widgetLabel(name){const match=/^(.+)_([0-9]+)$/.exec(name),type=match?match[1]:name;const label=meta.widget_registry?.[type]?.display_name;return label?`${label}${match?' '+match[2]:''}`:humanizeKey(name)}
 function escapeHtml(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function fetchJson(url,options={}){
   const response=await fetch(url,{...options,signal:AbortSignal.timeout(20000)});
@@ -350,17 +385,17 @@ function startStream(){
   if(streamInterval)return;img.style.visibility='';refreshPreview();streamInterval=setInterval(refreshPreview,500);
   document.getElementById('start-stream-btn').style.display='none';document.getElementById('stop-stream-btn').style.display='inline-block';
   document.getElementById('settings-pane').style.display='none';document.getElementById('container').classList.add('streaming');
-  document.getElementById('preview-hint').textContent='Live preview · Updates every half second';overlay.innerHTML='';
+  document.getElementById('preview-hint').textContent='Live preview · Updates every half second';overlay.innerHTML='';updatePreviewMode();
 }
 function stopStream(){
   if(streamInterval)clearInterval(streamInterval);streamInterval=null;
   document.getElementById('start-stream-btn').style.display='inline-block';document.getElementById('stop-stream-btn').style.display='none';
   document.getElementById('settings-pane').style.display='flex';document.getElementById('container').classList.remove('streaming');
-  document.getElementById('preview-hint').textContent='Drag a widget to arrange your display. Save when you’re ready.';resizeOverlay();
+  document.getElementById('preview-hint').textContent='Drag a widget to arrange your display. Save when you’re ready.';updatePreviewMode();resizeOverlay();
 }
 function resizeOverlay(){
   if(!img.complete||img.naturalWidth===0)return;
-  const pane=document.getElementById('preview-pane').getBoundingClientRect(),ratio=img.naturalWidth/img.naturalHeight;
+  const element=document.getElementById('preview-pane'),pane={width:element.clientWidth,height:element.clientHeight},ratio=img.naturalWidth/img.naturalHeight;
   const width=Math.min(pane.width,pane.height*ratio),height=width/ratio;
   overlay.style.width=`${width}px`;overlay.style.height=`${height}px`;overlay.style.left=`${(pane.width-width)/2}px`;overlay.style.top=`${(pane.height-height)/2}px`;
   if(!streamInterval&&!draggedEl)renderPreviewWidgets();
@@ -380,7 +415,7 @@ function previewWidgetRect(name){
   return {x:(position.x||0)-ax*width,y:(position.y||0)-ay*height,width,height};
 }
 function selectPreviewPage(page){
-  config.active_page=page;previewRects={};selectedNames.clear();renderPreviewWidgets();
+  config.active_page=page;previewRects={};selectedNames.clear();renderPreviewWidgets();updateWorkspace();
 }
 function previewWidgetVisible(name){
   if((config.widget_positions[name].page||'default')!==(config.active_page||'default'))return false;
@@ -492,7 +527,7 @@ function arrangePreviewSelection(operation){
   const before=layoutSnapshot();freezePreviewLayout();for(const name of names)applyPreviewRect(name,rects[name]);recordLayout(before);setDirty();renderPreviewWidgets();setStatus('Selection arranged. Save when ready.');
 }
 function renderPreviewWidgets(){
-  overlay.innerHTML='';if(!config.widget_positions||streamInterval)return;
+  overlay.innerHTML='';updatePreviewMode();if(!config.widget_positions||streamInterval)return;
   const displayedPage=meta.active_page??meta.widget_bounds?.page??config.active_page??'default';
   const pendingPage=(config.active_page||'default')!==displayedPage;
   img.style.visibility=pendingPage?'hidden':'';
@@ -500,7 +535,7 @@ function renderPreviewWidgets(){
   for(const name of sortedWidgetNames()){
     const position=config.widget_positions[name];if(!previewWidgetVisible(name))continue;
     const element=document.createElement('div');element.className='widget-box';element.classList.toggle('locked',!!position.locked);element.classList.toggle('active',selectedNames.has(name));element.setAttribute('aria-pressed',String(selectedNames.has(name)));
-    const label=document.createElement('span');label.textContent=humanizeKey(name);element.appendChild(label);element.dataset.name=name;element.tabIndex=0;element.setAttribute('role','button');element.setAttribute('aria-label',`${humanizeKey(name)}${position.locked?', locked':', use arrow keys to move; Enter to edit'}`);
+    const label=document.createElement('span');label.textContent=widgetLabel(name);element.appendChild(label);element.dataset.name=name;element.tabIndex=0;element.setAttribute('role','button');element.setAttribute('aria-label',`${humanizeKey(name)}${position.locked?', locked':', use arrow keys to move; Enter to edit'}`);
     positionPreviewElement(element,name);element.style.zIndex=String(position.z||0);
     element.onpointerdown=startDrag;element.onkeydown=event=>{
       if(busy)return;
@@ -555,6 +590,7 @@ function endDrag(event){if(!draggedEl||event.pointerId!==dragState.pointerId)ret
 function cancelDrag(){if(!draggedEl)return;const before=dragState.before,wasDirty=dragState.wasDirty;draggedEl=null;dragState=null;restoreLayout(before);setDirty(wasDirty);document.getElementById('preview-hint').textContent='Change canceled.'}
 document.addEventListener('pointerup',endDrag);document.addEventListener('pointercancel',cancelDrag);
 function createTabIntro(tab,title,description){const intro=document.createElement('div');intro.className='tab-intro';const heading=document.createElement('h1');heading.textContent=title;const detail=document.createElement('p');detail.textContent=description;intro.appendChild(heading);intro.appendChild(detail);tab.appendChild(intro)}
+function createDisclosure(title){const section=document.createElement('details');section.className='section disclosure';const summary=document.createElement('summary');summary.textContent=title;section.appendChild(summary);const body=document.createElement('div');body.className='section-body';section.appendChild(body);return body}
 function createSection(title){const section=document.createElement('div');section.className='section';const heading=document.createElement('h2');heading.textContent=title;section.appendChild(heading);return section}
 function addField(container,label,builder){
   const group=document.createElement('div');group.className='form-group';const caption=document.createElement('label');caption.textContent=label;
@@ -631,15 +667,15 @@ function renderWidgetsTab(){/*__WIDGETS__*/}
 function renderRemoteAudioTab(){/*__REMOTE_AUDIO__*/}
 function renderDiagnosticsTab(){/*__DIAGNOSTICS__*/}
 function renderActiveTab(){if(activeTab==='general')renderGeneralTab();else if(activeTab==='appearance')renderAppearanceTab();else if(activeTab==='widgets')renderWidgetsTab();else if(activeTab==='remote-audio')renderRemoteAudioTab();else renderDiagnosticsTab()}
-function renderAll(){renderActiveTab();renderPreviewWidgets()}
-img.onload=()=>{document.getElementById('preview-error').hidden=true;resizeOverlay()};
+function renderAll(){renderActiveTab();renderPreviewWidgets();updateWorkspace()}
+img.onload=()=>{document.getElementById('preview-error').hidden=true;document.getElementById('preview-pane').style.aspectRatio=`${img.naturalWidth}/${img.naturalHeight}`;resizeOverlay()};
 img.onerror=()=>{document.getElementById('preview-error').hidden=false;overlay.innerHTML=''};
 window.addEventListener('resize',resizeOverlay);
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue=''}});
 document.querySelector('.tabs').addEventListener('keydown',event=>{
-  if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)||busy)return;
+  if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key)||busy)return;
   const tabs=Array.from(document.querySelectorAll('.tab-btn')),current=tabs.findIndex(tab=>tab.dataset.tab===activeTab);
-  const index=event.key==='Home'?0:event.key==='End'?tabs.length-1:(current+(event.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length;
+  const index=event.key==='Home'?0:event.key==='End'?tabs.length-1:(current+(['ArrowRight','ArrowDown'].includes(event.key)?1:-1)+tabs.length)%tabs.length;
   event.preventDefault();switchTab(tabs[index].dataset.tab);tabs[index].focus();
 });
 document.addEventListener('keydown',event=>{
@@ -948,6 +984,7 @@ class MagicMirrorHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             html = HTML_TEMPLATE.replace("__THEME_PRESETS__", json.dumps(THEME_PRESETS)).replace("__ACCESSIBILITY_PRESETS__", json.dumps(ACCESSIBILITY_PRESETS))
+            html = html.replace("__STUDIO_CSS__", WEB_CSS)
             html = html.replace("/*__GENERAL__*/", self.server.general_js)
             html = html.replace("/*__APPEARANCE__*/", self.server.appearance_js)
             html = html.replace("/*__WIDGETS__*/", self.server.widgets_js)
@@ -1063,3 +1100,4 @@ def start_server(app, host="127.0.0.1", port=815):
     thread.daemon = True
     thread.start()
     return server
+
