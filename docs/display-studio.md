@@ -24,7 +24,14 @@ Close MagicMirror, download and extract the Display Studio update archive, then 
 
 The installer checks the existing source before making changes, creates a uniquely named `studio-backup-*` directory, and updates only `Main.py`, `web_server.py` and `interface_theme.py`. It leaves configuration, templates and media in place. It restores the previous files if a copy fails. Restart MagicMirror from the destination folder using your normal launch method. This is a source update, not a rebuilt Windows executable.
 
-If PowerShell blocks script execution, open the script in a text editor, review it, and paste its contents into your PowerShell window. Its default destination is `D:\projects\MagicMirror`.
+If PowerShell blocks script execution, run the following from the extracted update folder. This unblocks only the installer file and uses a separate PowerShell process; it does not change saved execution-policy settings. Organization Group Policy still applies.
+
+```powershell
+Unblock-File -LiteralPath '.\tools\Install-DisplayStudio.ps1'
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File '.\tools\Install-DisplayStudio.ps1' -Target 'D:\projects\MagicMirror'
+```
+
+The installer compares exact bytes against the original GitHub files. A previous installer incorrectly included an extra final newline in its reference copies and could reject an unmodified archive. If you downloaded the update before that fix, download a fresh archive before retrying. A remaining "contains other changes" message should be investigated rather than bypassed.
 
 To return to the prior version, close the application and copy the backed-up source files over the corresponding files in the project. If `interface_theme.py` did not previously exist, it can remain unused after restoring the original source files.
 
