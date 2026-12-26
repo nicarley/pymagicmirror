@@ -23,3 +23,6 @@ package-lock.json
 
 !/Build/build_windows.cmd
 !/Build/write_version_info.py
+!/Build/prepare_youtube_runtime.py
+!/Build/smoke_windows_release.py
+/release-assets/

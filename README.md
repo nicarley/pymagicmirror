@@ -191,6 +191,8 @@ python -m unittest discover -s tests -v
 
 ## Build for Windows
 
+Download the portable Windows x64 ZIP from [GitHub Releases](https://github.com/nicarley/pymagicmirror/releases). Extract the entire folder and run `MagicMirror.exe`. See [Windows release instructions](docs/windows-release.md) for upgrading an existing installation.
+
 Double-click `Build\BuildMagicMirror.cmd` to build and open the app with the project's existing configuration. The script creates `.venv` when needed and installs the pinned application and build dependencies. Its window stays open so you can read any errors.
 
 To build without launching:
