@@ -15,6 +15,12 @@ python Main.py
 
 The application creates `config.json` the first time it saves its settings. A webcam is not required unless camera background mode is selected.
 
+## Release versions
+
+The current release is **26.12.26.1**. Versions use `YY.MM.DD.revision`: a two-digit year, month and day, followed by the revision for that release date. The first release of each day uses revision `1`; further releases that day use `2`, `3`, and so on. For example, the next release on December 26, 2026 would be `26.12.26.2`, while the first release on December 27 would be `26.12.27.1`.
+
+`app_version.py` is the single source for the desktop app, web manager, Python package and Windows build. Keep the version fixed for each release, rather than changing it when the app starts. Source updates include this file; packaged Windows executables need to be rebuilt to receive a new version.
+
 ## Current Feature Set
 
 - Background modes:
@@ -284,3 +290,9 @@ In the web manager, switching to a different page hides the old page image and e
 - Fix removing widgets from desktop settings: the old editor no longer recreates deleted widgets when the list refreshes or settings are saved.
 - Keep the next widget selected after removal and clear the editor when the last widget is removed.
 - Ignore stale layout/status lookups and cancel active layout gestures when removing a widget, including through the web manager.
+
+### Version 26.12.26.1
+
+- Introduce the Display Studio desktop settings and web editor, with an optional Studio appearance preset.
+- Accept Windows CRLF line endings during source updates while continuing to protect local code changes.
+- Use `YY.MM.DD.revision` release numbers and update the shared version file alongside the interface files.

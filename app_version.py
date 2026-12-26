@@ -1,6 +1,11 @@
 """Single source of release identity for the app, package, and Windows build."""
-APP_VERSION = "26.10.22.16"  # YY.MM.DD.build
+# YY.MM.DD.revision: release date, then a revision starting at 1 each day.
+# Keep this fixed for a release; do not derive it from the launch date.
+APP_VERSION = "26.12.26.1"
 RELEASE_NOTES = [
+    "Polish desktop settings and the web editor with the Display Studio interface.",
+    "Recognize Windows line endings during updates while preserving local code changes.",
+    "Use YY.MM.DD.revision release numbers and include version information in source updates.",
     "Fix widget removal so stale settings and layout controls cannot recreate deleted widgets.",
     "Add an animated NOAA Weather Radar widget with automatic refresh, resizing, and cached playback.",
     "Fix page creation, assignments, removal, saved settings, and overnight schedules; keep web page previews consistent.",

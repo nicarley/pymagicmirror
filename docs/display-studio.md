@@ -22,7 +22,7 @@ Close MagicMirror, download and extract the Display Studio update archive, then 
 .\tools\Install-DisplayStudio.ps1 -Target 'D:\projects\MagicMirror'
 ```
 
-The installer checks the existing source before making changes, creates a uniquely named `studio-backup-*` directory, and updates only `Main.py`, `web_server.py` and `interface_theme.py`. It leaves configuration, templates and media in place. It restores the previous files if a copy fails. Restart MagicMirror from the destination folder using your normal launch method. This is a source update, not a rebuilt Windows executable.
+The installer checks the existing source before making changes, creates a uniquely named `studio-backup-*` directory, and updates only `Main.py`, `web_server.py`, `interface_theme.py` and `app_version.py`. It leaves configuration, templates and media in place. It restores the previous files if a copy fails. Restart MagicMirror from the destination folder using your normal launch method. This is a source update, not a rebuilt Windows executable.
 
 If PowerShell blocks script execution, run the following from the extracted update folder. This unblocks only the installer file and uses a separate PowerShell process; it does not change saved execution-policy settings. Organization Group Policy still applies.
 
@@ -31,7 +31,9 @@ Unblock-File -LiteralPath '.\tools\Install-DisplayStudio.ps1'
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File '.\tools\Install-DisplayStudio.ps1' -Target 'D:\projects\MagicMirror'
 ```
 
-The installer compares UTF-8 source against the original GitHub files and the update, treating Windows CRLF and Unix LF line endings as equivalent. It preserves all other whitespace and code differences when checking for local changes. If all three files already match the update, it reports that Display Studio is already installed and leaves them untouched.
+The installer compares UTF-8 source against the original GitHub files and the update, treating Windows CRLF and Unix LF line endings as equivalent. It preserves all other whitespace and code differences when checking for local changes. If all four files already match the update, it reports that Display Studio is already installed and leaves them untouched.
+
+Download a fresh update archive when installing a new release so the installer and version file come from the same release. Version numbers use `YY.MM.DD.revision`; `26.12.26.1` is the first release on December 26, 2026. Check the installed number in desktop Settings → Diagnostics or in the web manager after restarting. Rebuild a packaged Windows executable to update its embedded version.
 
 Earlier installers used incorrect baseline checksums or treated Windows line endings as local edits. If an older installer rejects an unchanged download, download a fresh archive before retrying. A remaining "contains other changes" message should be investigated rather than bypassed.
 
