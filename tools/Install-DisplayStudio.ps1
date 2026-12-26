@@ -3,9 +3,11 @@ param([string]$Target = 'D:\projects\MagicMirror')
 $ErrorActionPreference = 'Stop'
 $Source = Split-Path $PSScriptRoot -Parent
 $Files = @('Main.py', 'web_server.py', 'interface_theme.py')
+# SHA-256 of the exact files in upstream commit 1acea35ab794f423cad3ffca1d6d46ebdad67a83.
+# Use raw bytes: text retrieval or patching can add a final newline.
 $OriginalHashes = @{
-    'Main.py' = 'd49058453f12f33df02b7762d31662ed88cc8cbef0c64f0ffb0d04aea64c0dc5'
-    'web_server.py' = '5459e50f1fe48801eed631cf98d5688f3ed6d46b40c9c369ee4752403798c28c'
+    'Main.py' = '34875a321fb3cd488769493480e35c6c9a7cb28e2d5c22e21e5053cb55f68d2c'
+    'web_server.py' = '831f1395e9ed4efd5401657cf9169ddb6d9660c3b54461bc4ecf2f8e7fec499e'
 }
 
 if (-not (Test-Path (Join-Path $Target 'Main.py') -PathType Leaf)) {
