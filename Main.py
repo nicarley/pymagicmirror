@@ -47,6 +47,8 @@ import calendar
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
 
+from interface_theme import DESKTOP_PALETTE, DESKTOP_QSS
+
 CONFIG_FILE = "config.json"
 
 THEME_PRESETS = {
@@ -85,6 +87,7 @@ THEME_PRESETS = {
         "background_opacity": 0.18,
         "text_scale_multiplier": 1.0,
     },
+    "Studio": {"background_color": [12, 22, 28], "text_color": [232, 241, 238], "text_shadow_color": [0, 0, 0], "background_opacity": 0.15, "text_scale_multiplier": 1.0, "hide_widget_outlines": True, "sharp_text_mode": True},
 }
 
 WIDGET_DISPLAY_NAMES = {
@@ -446,6 +449,11 @@ OVERLAY_BUTTON_ACTIVE_QSS = OVERLAY_BUTTON_QSS + """
 QPushButton { background: #0066cc; border-color: #70b5ff; }
 QPushButton:hover { background: #0055b3; }
 """
+
+
+for _mode, _tokens in DESKTOP_PALETTE.items():
+    DESKTOP_COLORS[_mode].update(_tokens)
+DESKTOP_DIALOG_QSS += DESKTOP_QSS
 
 
 class DesignDialog(QDialog):
@@ -872,7 +880,7 @@ class SettingsDialog(DesignDialog):
         self.layout = QVBoxLayout(self)
         self.layout.setContentsMargins(28, 24, 28, 20)
         self.layout.setSpacing(16)
-        title = QLabel(f"MagicMirror  {APP_VERSION}")
+        title = QLabel("MagicMirror · Display Studio")
         title.setObjectName("dialogTitle")
         self.layout.addWidget(title)
         self.context_header = QLabel()
@@ -885,7 +893,15 @@ class SettingsDialog(DesignDialog):
         self.tabs.setAccessibleName("Settings categories")
         self.tabs.currentChanged.connect(lambda index: self.setWindowTitle(
             f"{self.tabs.tabText(index)} — MagicMirror Settings"))
-        self.layout.addWidget(self.tabs)
+        self.settings_body = QHBoxLayout()
+        self.settings_body.setSpacing(18)
+        self.settings_navigation = QListWidget()
+        self.settings_navigation.setObjectName("settingsNavigation")
+        self.settings_navigation.setAccessibleName("Settings categories")
+        self.settings_navigation.setFixedWidth(max(178, self.fontMetrics().horizontalAdvance("Remote audio") + 42))
+        self.settings_body.addWidget(self.settings_navigation)
+        self.settings_body.addWidget(self.tabs, 1)
+        self.layout.addLayout(self.settings_body, 1)
 
         self.general_tab = QWidget()
         self.general_layout = QVBoxLayout(self.general_tab)
@@ -922,6 +938,13 @@ class SettingsDialog(DesignDialog):
         self.tabs.addTab(self.diagnostics_tab, "Diagnostics")
         self.setup_diagnostics_tab()
 
+        for label in ("Display", "Appearance", "Pages", "Remote audio", "Widgets", "Issues", "Diagnostics"):
+            self.settings_navigation.addItem(label)
+        self.settings_navigation.setCurrentRow(self.tabs.currentIndex())
+        self.settings_navigation.currentRowChanged.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(self.settings_navigation.setCurrentRow)
+        self.update_settings_navigation()
+
         self.button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         self.button_box.button(QDialogButtonBox.StandardButton.Save).setText("Save changes")
         self.button_box.button(QDialogButtonBox.StandardButton.Save).setObjectName("primaryButton")
@@ -957,10 +980,22 @@ class SettingsDialog(DesignDialog):
         form_layout.setVerticalSpacing(14)
         form_layout.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
+    def update_settings_navigation(self):
+        # Preserve the tab widget API and keyboard access on compact screens.
+        compact = self.width() < max(1000, self.fontMetrics().height() * 50)
+        self.settings_navigation.setVisible(not compact)
+        self.tabs.tabBar().setVisible(compact)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, "settings_navigation"):
+            self.update_settings_navigation()
         if hasattr(self, "general_columns"):
-            compact = self.width() < max(1040, self.fontMetrics().height() * 54)
+            margins = self.layout.contentsMargins()
+            content_width = self.width() - margins.left() - margins.right()
+            if not self.settings_navigation.isHidden():
+                content_width -= self.settings_navigation.width() + self.settings_body.spacing()
+            compact = content_width < max(1000, self.fontMetrics().height() * 52)
             self.general_columns.setDirection(
                 QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight)
 
@@ -1899,6 +1934,7 @@ class SettingsDialog(DesignDialog):
             return
         for k, v in preset.items():
             self.config[k] = v
+        self.hide_widget_outlines_check.setChecked(self.config.get("hide_widget_outlines", False))
         self.opacity_slider.setValue(int(self.config.get("background_opacity", 0.0) * 100))
         self.text_size_slider.setValue(int(self.config.get("text_scale_multiplier", 1.0) * 100))
         self.parent.central_widget.update()
@@ -6364,3 +6400,4 @@ if __name__ == "__main__":
     current_window["instance"] = window
     window.show()
     sys.exit(app.exec())
+

@@ -11,7 +11,7 @@ DOM = r"""
 const assert=require('node:assert/strict');
 class Element {
   constructor(tag='div'){this.tagName=tag.toUpperCase();this.children=[];this.style={};this.dataset={};this.attributes={};this.value='';this.id='';this.classList={toggle(){},add(){},remove(){}};this.clientWidth=1000;this.clientHeight=500}
-  appendChild(child){this.children.push(child);return child}
+  appendChild(child){child.parentElement=this;this.children.push(child);return child}
   set innerHTML(value){this.children=[]}
   setAttribute(key,value){this.attributes[key]=value}
   removeAttribute(key){delete this.attributes[key]}
@@ -63,6 +63,47 @@ class WebUiTests(unittest.TestCase):
             capture_output=True, text=True, encoding="utf-8", timeout=15,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_preview_modes_do_not_modify_layout_or_dirty_state(self):
+        self.run_js(r"""
+          state={};config={active_page:'default',widget_positions:{a:{page:'default',x:.1,y:.2}}};
+          meta={active_page:'default'};const original=JSON.stringify(config);
+          renderPreviewWidgets();assert.equal(overlay.hidden,true);
+          setPreviewEditing(true);assert.equal(overlay.hidden,false);
+          assert.equal(document.getElementById('mode-edit').attributes['aria-pressed'],'true');
+          setPreviewEditing(false);assert.equal(overlay.hidden,true);
+          assert.equal(dirty,false);assert.equal(JSON.stringify(config),original);
+          setDirty();setPreviewEditing(true);assert.equal(dirty,true);
+          streamInterval=1;updatePreviewMode();assert.equal(overlay.hidden,true);
+          streamInterval=null;updatePreviewMode();assert.equal(overlay.hidden,false);
+        """)
+
+    def test_page_picker_tracks_draft_page_and_widget_count(self):
+        self.run_js(r"""
+          state={};config={active_page:'default',widget_positions:{a:{page:'default'},b:{page:'evening'}}};
+          meta={active_page:'default',layout_pages:['default','evening']};
+          updateWorkspace();assert.equal(document.getElementById('preview-page').value,'default');
+          selectPreviewPage('evening');assert.equal(document.getElementById('preview-page').value,'evening');
+          assert.match(document.getElementById('display-summary').textContent,/1 widget.*Evening/);
+          assert.match(document.getElementById('workspace-hint').textContent,/Save changes/);
+          setBusy(true);assert.equal(document.getElementById('preview-page').disabled,true);
+          setBusy(false);assert.equal(document.getElementById('preview-page').disabled,false);
+        """)
+
+    def test_content_editor_keeps_actions_and_disclosures_available(self):
+        self.run_js(r"""
+          state={};config={widget_positions:{weatherforecast_1:{page:'default'}},widget_settings:{weatherforecast_1:{days:5}}};
+          meta={widget_types:['weatherforecast'],widget_registry:{weatherforecast:{display_name:'Weather forecast'}},layout_pages:['default']};
+          renderWidgetsTab();const tab=document.getElementById('tab-widgets');
+          const disclosures=tab.children.filter(child=>child.tagName==='DETAILS');
+          assert.equal(disclosures.length,2);
+          assert.equal(disclosures[0].children[0].textContent,'Alignment tools');
+          assert.equal(disclosures[1].children[0].textContent,'Templates');
+          assert.equal(tab.querySelectorAll('button').some(button=>button.textContent==='Refresh now'),true);
+          assert.equal(tab.querySelectorAll('button').some(button=>button.textContent==='Remove'),true);
+          assert.equal(widgetLabel('weatherforecast_1'),'Weather forecast 1');
+          assert.equal(widgetLabel('custom_name'),'Custom Name');
+        """)
 
     def test_full_page_javascript_parses(self):
         result = subprocess.run(
@@ -331,3 +372,4 @@ assert.equal(previewWidgetRect('ical_1').width,before.width);
 
 if __name__ == "__main__":
     unittest.main()
+
