@@ -31,7 +31,9 @@ Unblock-File -LiteralPath '.\tools\Install-DisplayStudio.ps1'
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File '.\tools\Install-DisplayStudio.ps1' -Target 'D:\projects\MagicMirror'
 ```
 
-The installer compares exact bytes against the original GitHub files. A previous installer incorrectly included an extra final newline in its reference copies and could reject an unmodified archive. If you downloaded the update before that fix, download a fresh archive before retrying. A remaining "contains other changes" message should be investigated rather than bypassed.
+The installer compares UTF-8 source against the original GitHub files and the update, treating Windows CRLF and Unix LF line endings as equivalent. It preserves all other whitespace and code differences when checking for local changes. If all three files already match the update, it reports that Display Studio is already installed and leaves them untouched.
+
+Earlier installers used incorrect baseline checksums or treated Windows line endings as local edits. If an older installer rejects an unchanged download, download a fresh archive before retrying. A remaining "contains other changes" message should be investigated rather than bypassed.
 
 To return to the prior version, close the application and copy the backed-up source files over the corresponding files in the project. If `interface_theme.py` did not previously exist, it can remain unused after restoring the original source files.
 

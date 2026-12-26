@@ -3,11 +3,22 @@ param([string]$Target = 'D:\projects\MagicMirror')
 $ErrorActionPreference = 'Stop'
 $Source = Split-Path $PSScriptRoot -Parent
 $Files = @('Main.py', 'web_server.py', 'interface_theme.py')
-# SHA-256 of the exact files in upstream commit 1acea35ab794f423cad3ffca1d6d46ebdad67a83.
-# Use raw bytes: text retrieval or patching can add a final newline.
+# SHA-256 of the LF files in upstream commit 1acea35ab794f423cad3ffca1d6d46ebdad67a83.
+# Only CRLF line endings are normalized; all other content must match.
 $OriginalHashes = @{
     'Main.py' = '34875a321fb3cd488769493480e35c6c9a7cb28e2d5c22e21e5053cb55f68d2c'
     'web_server.py' = '831f1395e9ed4efd5401657cf9169ddb6d9660c3b54461bc4ecf2f8e7fec499e'
+}
+
+function Get-SourceHash([string]$Path) {
+    $Utf8 = [System.Text.UTF8Encoding]::new($false, $true)
+    $Content = $Utf8.GetString([System.IO.File]::ReadAllBytes($Path)).Replace("`r`n", "`n")
+    $Hasher = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return [System.BitConverter]::ToString($Hasher.ComputeHash($Utf8.GetBytes($Content))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $Hasher.Dispose()
+    }
 }
 
 if (-not (Test-Path (Join-Path $Target 'Main.py') -PathType Leaf)) {
@@ -20,9 +31,9 @@ foreach ($Name in $Files) {
     $NewFile = Join-Path $Source $Name
     $CurrentFile = Join-Path $Target $Name
     if (-not (Test-Path $NewFile -PathType Leaf)) { throw "Update is missing $Name." }
-    $NewHash = (Get-FileHash -LiteralPath $NewFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    $NewHash = Get-SourceHash $NewFile
     if (Test-Path $CurrentFile) {
-        $CurrentHash = (Get-FileHash -LiteralPath $CurrentFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        $CurrentHash = Get-SourceHash $CurrentFile
         if ($CurrentHash -eq $NewHash) { continue }
         if (-not $OriginalHashes.ContainsKey($Name) -or $CurrentHash -ne $OriginalHashes[$Name]) {
             throw "$Name contains other changes. The update stopped without replacing any files."
