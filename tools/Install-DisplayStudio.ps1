@@ -2,12 +2,13 @@ param([string]$Target = 'D:\projects\MagicMirror')
 
 $ErrorActionPreference = 'Stop'
 $Source = Split-Path $PSScriptRoot -Parent
-$Files = @('Main.py', 'web_server.py', 'interface_theme.py')
+$Files = @('Main.py', 'web_server.py', 'interface_theme.py', 'app_version.py')
 # SHA-256 of the LF files in upstream commit 1acea35ab794f423cad3ffca1d6d46ebdad67a83.
 # Only CRLF line endings are normalized; all other content must match.
 $OriginalHashes = @{
     'Main.py' = '34875a321fb3cd488769493480e35c6c9a7cb28e2d5c22e21e5053cb55f68d2c'
     'web_server.py' = '831f1395e9ed4efd5401657cf9169ddb6d9660c3b54461bc4ecf2f8e7fec499e'
+    'app_version.py' = 'bf87307859f93d479b095ac4dc4b5a065515ffd56bf8ac7c0f7540d365c8810a'
 }
 
 function Get-SourceHash([string]$Path) {
