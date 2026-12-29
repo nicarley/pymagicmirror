@@ -4,6 +4,7 @@ import copy
 import random
 import tempfile
 import unittest
+from unittest.mock import patch
 from itertools import combinations
 
 from PySide6.QtCore import QRect, QPointF
@@ -12,6 +13,7 @@ from PySide6.QtCore import Qt
 
 import test_desktop
 from widget_layout import arrange_widgets
+from Main import MagicMirrorApp
 
 
 class WidgetSpacingTests(unittest.TestCase):
@@ -133,3 +135,58 @@ class WidgetSpacingTests(unittest.TestCase):
             snapshot = self.window.preview_widget_bounds['widgets']
             self.assertIn(photo_name, snapshot)
             self.assertIn(calendar_name, snapshot)
+
+    def test_saved_regions_survive_content_refresh_reload_and_screen_resize(self):
+        self.window.config['widget_positions']['time_2'].update(page='default')
+        self.window.widget_manager.widgets['time_2'].text = '12:34'
+        initial = self.window.get_widget_layout_rects()[1]
+        self.window.store_displayed_layout(initial)
+        config = MagicMirrorApp.normalized_config(self.window.config)
+        with patch.object(MagicMirrorApp, 'load_config',
+                          lambda app: setattr(app, 'config', copy.deepcopy(config))):
+            restored = MagicMirrorApp()
+        self.addCleanup(restored.close)
+        restored.scene_scheduler_timer.stop()
+        restored.central_widget.resize(960, 640)
+        self.assertEqual(restored.get_widget_layout_rects()[1], initial)
+        restored.apply_widget_text_update('sports_1', 'Much longer scoreboard ' * 20 + '\n' * 15)
+        self.assertEqual(restored.get_widget_layout_rects()[1], initial)
+        restored.widget_manager.load_widgets()
+        self.assertEqual(restored.get_widget_layout_rects()[1], initial)
+        restored.config['active_page'] = 'other'
+        self.assertEqual(restored.get_widget_layout_rects()[1], {})
+        restored.config['active_page'] = 'default'
+        for width, height in ((480, 320), (320, 600), (1920, 1080), (960, 640)):
+            restored.central_widget.resize(width, height)
+            rects = restored.get_widget_layout_rects()[1]
+            self.assert_separated(rects, width, height)
+            for name, rect in rects.items():
+                old = initial[name]
+                self.assertAlmostEqual(rect.x() / width, old.x() / 960, delta=1 / width)
+                self.assertAlmostEqual(rect.y() / height, old.y() / 640, delta=1 / height)
+                self.assertAlmostEqual(rect.width() / width, old.width() / 960, delta=2 / width)
+                self.assertAlmostEqual(rect.height() / height, old.height() / 640, delta=2 / height)
+        self.assertEqual(restored.get_widget_layout_rects()[1], initial)
+
+    def test_finishing_edit_preserves_legacy_layout_before_feed_refresh(self):
+        initial = self.window.get_widget_layout_rects()[1]
+        self.window.edit_mode = True
+        self.window.toggle_edit_mode()
+        self.window.apply_widget_text_update('sports_1', 'Different content ' * 30)
+        self.assertEqual(self.window.get_widget_layout_rects()[1], initial)
+
+    def test_deliberate_geometry_changes_still_resize_saved_widgets(self):
+        before = self.window.get_widget_layout_rects()[1]
+        self.window.store_displayed_layout(before)
+        self.window.set_widget_resize_value('sports_1', 0.5)
+        self.assertLess(self.window.get_widget_bbox('sports_1').width(), before['sports_1'].width())
+
+    def test_moving_center_anchored_widget_after_large_content_change_survives_save(self):
+        self.window.get_widget_layout('sports_1').update(x=.5, y=.5, anchor='center')
+        initial = self.window.get_widget_layout_rects()[1]
+        self.window.store_displayed_layout(initial)
+        self.window.apply_widget_text_update('sports_1', 'Long updated content ' * 200)
+        moved = {name: rect.translated(10, 10) for name, rect in initial.items()}
+        self.window.store_displayed_layout(moved)
+        self.window.config.update(MagicMirrorApp.normalized_config(self.window.config))
+        self.assertEqual(self.window.get_widget_layout_rects()[1], moved)

@@ -5,10 +5,10 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QEvent, QPoint, Qt, QThread
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QSlider, QSpinBox
+from PySide6.QtWidgets import QComboBox, QSlider, QSpinBox
 
 import test_desktop
-from weather_radar import RADAR_GIF_URL, download_radar
+from weather_radar import RADAR_GIF_URL, RADAR_SOURCES, download_radar
 from widget_manager import WeatherRadarWidget
 
 
@@ -95,7 +95,8 @@ class RadarTests(unittest.TestCase):
         release = threading.Event()
         self.addCleanup(release.set)
         threads = []
-        def fetch(_session):
+        def fetch(_session, url):
+            self.assertEqual(url, RADAR_GIF_URL)
             threads.append(QThread.currentThread())
             release.wait(2)
             return GIF
@@ -160,12 +161,50 @@ class RadarTests(unittest.TestCase):
                 break
         refresh = dialog.widget_settings_area.findChild(QSpinBox, "radar_refresh_minutes")
         width = dialog.widget_settings_area.findChild(QSlider, "radar_scale_slider")
+        source = dialog.widget_settings_area.findChild(QComboBox, "radar_source_combo")
+        self.assertEqual(source.currentData(), "national")
+        with patch("widget_manager.download_radar", return_value=GIF) as fetch:
+            source.setCurrentIndex(source.findData("klsx"))
+            self.pump_until(lambda: not self.widget.refresh_in_progress)
+        self.assertEqual(fetch.call_args.args[1], RADAR_SOURCES["klsx"]["url"])
+        self.assertEqual(self.window.config["widget_settings"][self.name]["source"], "klsx")
         refresh.setValue(3)
         width.setValue(50)
         self.assertEqual(self.widget.get_refresh_interval(), 180000)
         self.assertEqual(self.window.get_widget_resize_value(self.name), 0.5)
         self.window.config["widget_settings"][self.name]["refresh_minutes"] = -10
         self.assertEqual(self.widget.get_refresh_interval(), 60000)
+
+    def test_switching_source_drops_cached_radar_and_ignores_pending_old_result(self):
+        self.install()
+        old_player = self.widget.player
+        self.widget.refresh_in_progress = True
+        self.window.config["widget_settings"][self.name]["source"] = "klsx"
+        with patch("widget_manager.download_radar", side_effect=OSError("offline")) as fetch:
+            self.assertTrue(self.widget.refresh_now(self.window))
+            self.pump_until(lambda: not self.widget.refresh_in_progress)
+        self.assertEqual(fetch.call_args.args[1], RADAR_SOURCES["klsx"]["url"])
+        self.assertTrue(old_player.closed)
+        old_player.receive(GIF, "")
+        self.assertEqual(self.widget.gif_data, b"")
+        self.assertFalse(self.widget.showing_cached)
+        self.assertIsNone(self.widget.player.movie)
+        self.install()
+        self.window.widget_manager.load_widgets()
+        replacement = self.window.widget_manager.widgets[self.name]
+        self.assertEqual(replacement.gif_data, GIF)
+        self.assertEqual(replacement.cache_identity(), RADAR_SOURCES["klsx"]["url"])
+        self.window.config["widget_settings"][self.name]["source"] = "national"
+        self.window.widget_manager.load_widgets()
+        self.assertEqual(self.window.widget_manager.widgets[self.name].gif_data, b"")
+
+    def test_radar_loading_and_new_aspect_ratio_keep_saved_area(self):
+        before = self.window.get_widget_layout_rects()[1]
+        self.window.store_displayed_layout(before)
+        self.install()  # Tiny 2:1 GIF differs from the loading placeholder's ratio.
+        self.assertEqual(self.window.get_widget_layout_rects()[1], before)
+        self.window.widget_manager.load_widgets()
+        self.assertEqual(self.window.get_widget_layout_rects()[1], before)
 
 
 class RadarDownloadTests(unittest.TestCase):
@@ -183,6 +222,12 @@ class RadarDownloadTests(unittest.TestCase):
         self.assertEqual(download_radar(session), GIF)
         self.assertEqual(session.get.call_args.args[0], RADAR_GIF_URL)
         self.assertTrue(session.get.call_args.kwargs["stream"])
+
+    def test_downloads_selected_st_louis_loop(self):
+        session = self.session(GIF)
+        self.assertEqual(download_radar(session, RADAR_SOURCES["klsx"]["url"]), GIF)
+        self.assertEqual(session.get.call_args.args[0],
+                         "https://radar.weather.gov/ridge/standard/KLSX_loop.gif")
 
     def test_rejects_html_oversized_downloads_and_invalid_dimensions(self):
         with self.assertRaises(ValueError):

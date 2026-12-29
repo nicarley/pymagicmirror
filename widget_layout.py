@@ -1,10 +1,103 @@
 """Arrange measured widget surfaces without changing saved layout preferences."""
 
 import math
+from functools import lru_cache
 from PySide6.QtCore import QRect
 
 
 WIDGET_GAP = 6  # Minimum space between widget surfaces, in display pixels.
+
+
+@lru_cache(maxsize=8)
+def glass_frames(width, height, news):
+    """Responsive starter areas. An ordinary display frame replaces these on edit."""
+    wide = width > height * 1.14
+    span = min(width * .88, height * 1.42) if wide else min(width * .84, height * .69)
+    gap = span * (.017 if wide else .024)
+    left = (width - span) / 2
+    areas = {}
+
+    def place(slot, x, y, w, h):
+        areas[slot] = QRect(round(x), round(y), round(x + w) - round(x), round(y + h) - round(y))
+
+    def row(slots, y, h):
+        w = (span + gap) / len(slots) - gap
+        for index, slot in enumerate(slots):
+            place(slot, left + index * (w + gap), height * y, w, height * h)
+
+    def centered(slot, y, h, max_width):
+        w = min(span, max_width * height)
+        place(slot, (width - w) / 2, height * y, w, height * h)
+
+    if wide:
+        centered("date", .034, .05, .54)
+        centered("time", .098, .184, .74)
+        row(["quotes"], .685, .098)
+        if news:
+            row(["calendar", "weather", "moon"], .317, .35)
+            tile = areas["moon"]
+            h = (tile.height() - gap) / 2
+            place("moon", tile.x(), tile.y(), tile.width(), h)
+            place("sun", tile.x(), tile.y() + h + gap, tile.width(), h)
+            w = (span - 2 * gap) / 3
+            place("system", left, .804 * height, w, .14 * height)
+            place("news", left + w + gap, .804 * height, span - w - gap, .14 * height)
+        else:
+            row(["calendar", "weather"], .317, .35)
+            row(["system", "moon", "sun"], .804, .14)
+    else:
+        centered("date", .047, .035, .39)
+        centered("time", .094, .125, .48)
+        w = (span - gap) / 2
+        y = height * .25
+        h = min(height * .32, w * 1.36)
+        place("calendar", left, y, w, h * .71 - gap)
+        place("moon", left, y + h * .71, w, h * .29)
+        place("weather", left + w + gap, y, w, h)
+        bottom = height * (.765 if news else .813)
+        row(["quotes"], (y + h + bottom) / (2 * height) - .043, .086)
+        row(["system", "sun"], bottom / height, .088 if news else .105)
+        if news:
+            row(["news"], .853 + gap / height, .067)
+    return areas
+
+
+def layout_frame_signature(layout, settings):
+    """Only deliberate geometry edits invalidate a saved area, not feed content."""
+    return [layout.get(key, default) for key, default in (
+        ("x", 0.5), ("y", 0.5), ("anchor", "nw"), ("width", 0.18),
+        ("height", 0.08), ("fixed_size", False), ("fit_scale_x", 1.0),
+        ("fit_scale_y", 1.0), ("page", "default"))] + [
+        settings.get("font_scale", 1.0), settings.get("image_scale", 0.45),
+        settings.get("style", "")]
+
+
+def saved_widget_frame(layout, settings, width, height):
+    frame = layout.get("display_frame")
+    if not isinstance(frame, dict):
+        return None
+    if isinstance(frame.get("glass_slot"), str):
+        # The template sizes its content inside the area, so adjusting text
+        # alone must not drop the tile back to its legacy, measured bounds.
+        if (width <= 0 or height <= 0 or frame.get("signature") !=
+                layout_frame_signature(layout, {**settings, "font_scale": 1.0})):
+            return None
+        area = glass_frames(width, height, bool(frame.get("news"))).get(frame["glass_slot"])
+        return QRect(area) if area is not None else None
+    if frame.get("signature") != layout_frame_signature(layout, settings):
+        return None
+    try:
+        x, y, w, h = [float(frame[key]) for key in ("x", "y", "width", "height")]
+        if not all(math.isfinite(v) for v in (x, y, w, h)) or not (
+                0 <= x < 1 and 0 <= y < 1 and 0 < w <= 1 and 0 < h <= 1
+                and x + w <= 1.000001 and y + h <= 1.000001):
+            return None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    # Round edges consistently so adjacent regions remain adjacent at any size.
+    left, top = round(x * width), round(y * height)
+    return QRect(left, top, max(1, round((x + w) * width) - left),
+                 max(1, round((y + h) * height) - top))
 
 
 def arrange_widgets(bounds, width, height, *, locked=(), tickers=(), moving=None, gap=WIDGET_GAP):

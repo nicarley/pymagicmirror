@@ -52,7 +52,9 @@ class PageTests(unittest.TestCase):
         on_default=[name for name in self.window.config['widget_positions'] if self.window.get_widget_layout(name)['page']=='default']
         self.assertTrue(any(name.startswith('time_') for name in on_default))
         self.assertTrue(any(name.startswith('date_') for name in on_default))
-        self.assertEqual(self.window.get_widget_layout('time_2'),original['time_2'])
+        # Saving may add a display area, but must not change the other page's preferences.
+        current=self.window.get_widget_layout('time_2')
+        self.assertEqual({key:current[key] for key in original['time_2']},original['time_2'])
 
     def test_removing_page_cannot_be_undone_by_stale_editor_or_schedule(self):
         self.window.config['scene_schedule_enabled']=True

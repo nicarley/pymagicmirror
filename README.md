@@ -15,6 +15,14 @@ python Main.py
 
 The application creates `config.json` the first time it saves its settings. A webcam is not required unless camera background mode is selected.
 
+## Liquid Glass
+
+New setups start with **Liquid Glass** selected. On an existing mirror, open **Settings → Pages → Layout Templates**, choose **Liquid Glass**, then select **Apply Template** and **Save changes**. If your current page already has widgets, the template opens a separate page. Use **Pages → Active Page** to switch back.
+
+The template centers a 24-hour clock above the calendar and forecast. It uses configured calendar feeds for the agenda and shows a local month when no feeds are available. A configured RSS feed adds a headline below the system gauges and daylight times. Use **Widgets** to change the time format, weather location or individual sources.
+
+The layout adapts to portrait and landscape displays until you move or resize widgets. Those edits save the arrangement you chose. The theme applies across pages. To change the styling alone, use **Appearance → Theme Preset** in the desktop app or web manager. Choose **Default** to return to the classic appearance.
+
 ## Release versions
 
 The current release is **26.12.26.1**. Versions use `YY.MM.DD.revision`: a two-digit year, month and day, followed by the revision for that release date. The first release of each day uses revision `1`; further releases that day use `2`, `3`, and so on. For example, the next release on December 26, 2026 would be `26.12.26.2`, while the first release on December 27 would be `26.12.27.1`.
@@ -39,7 +47,8 @@ The current release is **26.12.26.1**. Versions use `YY.MM.DD.revision`: a two-d
 - Layout management:
   - drag widgets in edit mode
   - smooth corner resizing with stationary neighbors and overlap limits; press `Esc` to cancel a resize
-  - automatic spacing prevents widget overlap as content or screen size changes; crowded layouts scale down to fit
+  - saved widget areas preserve the page arrangement across reloads and screen sizes; content scales to fit
+  - automatic spacing resolves overlap when adding or deliberately resizing widgets
   - per-widget anchor, size, z-index, lock, and grouping
   - multiple layout pages: `default`, `morning`, `evening`, `work`, `photo-frame`
   - conditional widget visibility rules by time/day/background mode
@@ -64,7 +73,7 @@ The current release is **26.12.26.1**. Versions use `YY.MM.DD.revision`: a two-d
 - `dailyagenda`
 - `commute`
 - `weatherforecast`
-- `weatherradar` (animated NOAA radar)
+- `weatherradar` (animated NOAA national or St. Louis/KLSX radar)
 - `rss`
 - `sports`
 - `stock`
@@ -209,6 +218,7 @@ The packaged application is written to `dist\MagicMirror`. Use `.\Build\build_wi
 | --- | --- |
 | `Main.py` | Desktop application, configuration UI, layouts, and media backgrounds |
 | `widget_manager.py` | Widget implementations and refresh management |
+| `liquid_glass.py`, `glass_weather.py`, `glass_sky.py` | Mirror panels, clock, weather and sky illustrations |
 | `web_server.py` | Local web manager and remote configuration API |
 | `stock_widget.py`, `sports_widget.py`, `history_widget.py` | Specialized widget modules |
 | `templates/` | Reusable layout and widget templates |
@@ -292,6 +302,12 @@ In the web manager, switching to a different page hides the old page image and e
 - Fix removing widgets from desktop settings: the old editor no longer recreates deleted widgets when the list refreshes or settings are saved.
 - Keep the next widget selected after removal and clear the editor when the last widget is removed.
 - Ignore stale layout/status lookups and cancel active layout gestures when removing a widget, including through the web manager.
+
+### Version 26.11.12.1
+
+- In Weather Radar settings, choose **National radar (CONUS)** or **St. Louis radar (KLSX)**. Both desktop settings and the web manager save the selection. Existing radar widgets keep the national feed until changed. Switching sources clears the previous source's animation, including pending downloads.
+- Saved layouts now retain each widget's screen area across reloads, page switches, content refreshes, and different window sizes. Text and images scale proportionally within those areas; calendars continue to fit their grids and tickers keep their full-width strips.
+- For an existing layout, finish Edit layout with **Done**, or save settings once, to retain its displayed areas. Dragging, resizing, and layout controls still allow deliberate changes.
 
 ### Version 26.12.26.1
 
