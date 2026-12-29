@@ -25,7 +25,7 @@ The layout adapts to portrait and landscape displays until you move or resize wi
 
 ## Release versions
 
-The current release is **26.12.26.1**. Versions use `YY.MM.DD.revision`: a two-digit year, month and day, followed by the revision for that release date. The first release of each day uses revision `1`; further releases that day use `2`, `3`, and so on. For example, the next release on December 26, 2026 would be `26.12.26.2`, while the first release on December 27 would be `26.12.27.1`.
+The current release is **26.12.29.1**. Every app update gets a new `YY.MM.DD.revision` number. The first update each day uses revision `1`. Each further update that day increments the revision by one.
 
 `app_version.py` is the single source for the desktop app, web manager, Python package and Windows build. Keep the version fixed for each release, rather than changing it when the app starts. Source updates include this file; packaged Windows executables need to be rebuilt to receive a new version.
 
@@ -314,3 +314,9 @@ In the web manager, switching to a different page hides the old page image and e
 - Introduce the Display Studio desktop settings and web editor, with an optional Studio appearance preset.
 - Accept Windows CRLF line endings during source updates while continuing to protect local code changes.
 - Use `YY.MM.DD.revision` release numbers and update the shared version file alongside the interface files.
+
+### Version 26.12.29.1
+
+- Add the Liquid Glass theme, a responsive mirror layout and illustrated weather, daylight and moon widgets.
+- Preserve manually arranged widget positions across refreshes, page changes and different display sizes.
+- Respect text size settings in Liquid Glass month calendars and show extra event counts beside each date.

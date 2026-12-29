@@ -37,7 +37,7 @@ Before copying, the installer checks all eleven files and backs up the existing 
 | Widgets and layout | `widget_manager.py`, `widget_layout.py`, `weather_radar.py` |
 | Version and packaging | `app_version.py`, `pyproject.toml` |
 
-The installer leaves settings, templates and media untouched. If a copy fails, it attempts to restore the previous files and remove newly added modules. Restart MagicMirror from the destination folder using your usual Python launch command. If you run a packaged Windows executable, [rebuild the executable](../README.md#build-for-windows) to include the source changes. The source update retains the `26.12.26.1` version number.
+The installer leaves settings, templates and media untouched. If a copy fails, it attempts to restore the previous files and remove newly added modules. Restart MagicMirror from the destination folder using your usual Python launch command. The source update includes the version from `app_version.py`. If you run a packaged Windows executable, [rebuild the executable](../README.md#build-for-windows) to include the new code and version.
 
 If PowerShell blocks script execution, verify the download and run the following commands from the extracted update folder. This unblocks only the installer file and uses a separate PowerShell process. Organization Group Policy still applies.
 
