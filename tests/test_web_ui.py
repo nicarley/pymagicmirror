@@ -71,6 +71,30 @@ class WebUiTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_radar_selector_supports_old_settings_and_saves_source(self):
+        self.run_js(r"""
+          state={};config={widget_positions:{weatherradar_1:{x:.1,y:.1,page:'default'}},widget_settings:{weatherradar_1:{image_scale:.45,refresh_minutes:5}}};
+          selectedWidgetName='weatherradar_1';
+          meta={widget_types:['weatherradar'],layout_pages:['default'],radar_sources:[{value:'national',label:'National radar (CONUS)'},{value:'klsx',label:'St. Louis radar (KLSX)'}]};
+          renderWidgetsTab();
+          const source=document.getElementById('tab-widgets').querySelectorAll('select').find(select=>select.children.some(option=>option.value==='klsx'));
+          assert.ok(source);assert.equal(source.children.find(option=>option.selected).value,'national');
+          source.value='klsx';source.onchange({target:source});
+          assert.equal(config.widget_settings.weatherradar_1.source,'klsx');
+          renderWidgetsTab();
+          assert.equal(document.getElementById('tab-widgets').querySelectorAll('select').find(select=>select.children.some(option=>option.value==='klsx')).children.find(option=>option.selected).value,'klsx');
+        """)
+
+    def test_saved_preview_area_survives_reload_and_content_size_changes(self):
+        self.run_js(r"""
+          state={};config={active_page:'default',widget_positions:{a:{x:.1,y:.1,anchor:'nw',page:'default'}},widget_settings:{a:{font_scale:1}}};
+          meta={widget_bounds:{page:'default',width:1000,height:500,widgets:{a:{x:.1,y:.1,width:.3,height:.2,raw_x:.1,raw_y:.1,raw_width:.3,raw_height:.2,position:{x:.1,y:.1,anchor:'nw'}}}}};
+          const target={x:.2,y:.3,width:.25,height:.15};applyPreviewRect('a',target);
+          config=JSON.parse(JSON.stringify(config));previewRects={};meta.widget_bounds.widgets.a.width=.8;meta.widget_bounds.widgets.a.height=.6;
+          assert.deepEqual(previewWidgetRect('a'),target);
+          config.widget_positions.a.anchor='se';assert.notDeepEqual(previewWidgetRect('a'),target);
+        """)
+
     def test_backup_save_chooser_uses_full_server_copy_and_keeps_edits(self):
         self.run_js(r"""
           state={};config={widget_positions:{},widget_settings:{},FMP_API_KEY:'__CONFIGURED__'};setDirty();

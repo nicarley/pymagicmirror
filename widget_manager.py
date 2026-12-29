@@ -6,7 +6,8 @@ from urllib3.util.retry import Retry
 from datetime import datetime, date, timedelta
 import feedparser
 from calendar_service import parse_calendar
-from weather_radar import RADAR_GIF_URL, RadarPlayer, download_radar
+from weather_radar import radar_source, RadarPlayer, download_radar
+from liquid_glass import draw_glass_widget, paint_panel, panel_path
 from PySide6.QtCore import QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QPainter
 import pytz
@@ -358,10 +359,15 @@ class BaseWidget:
         # Manual refresh shares the worker guard and never adds another timer.
         if hasattr(self, "_update_text_worker"):
             return self.run_worker_update(app)
-        self._update_text()
-        if getattr(app, "central_widget", None):
-            app.central_widget.update()
+        self.update_local_text(app)
         return True
+
+    def update_local_text(self, app):
+        # A still background and a page without tickers have no frame timer.
+        previous = self.text
+        self._update_text()
+        if self.text != previous and getattr(app, "central_widget", None):
+            app.central_widget.update()
 
     def mark_updated(self):
         self.showing_cached = False
@@ -472,7 +478,7 @@ class TimeWidget(BaseWidget):
         self.mark_updated()
         self.text = self._decorate_text(datetime.now(pytz.timezone(widget_timezone_name(self.config, self.widget_name))).strftime("%I:%M %p" if time_format == "12h" else "%H:%M"))
     def update(self, app):
-        self._update_text()
+        self.update_local_text(app)
         self.update_timer = app.after(1000, lambda: self.update(app))
 
 class DateWidget(BaseWidget):
@@ -482,7 +488,7 @@ class DateWidget(BaseWidget):
         self.mark_updated()
         self.text = self._decorate_text(datetime.now(pytz.timezone(widget_timezone_name(self.config, self.widget_name))).strftime(date_format))
     def update(self, app):
-        self._update_text()
+        self.update_local_text(app)
         self.update_timer = app.after(1000, lambda: self.update(app))
 
 class WorldClockWidget(BaseWidget):
@@ -501,7 +507,7 @@ class WorldClockWidget(BaseWidget):
             print(f"WorldClock update error: {e}")
             self.set_error("clock error", None, "Clock Error")
     def update(self, app):
-        self._update_text()
+        self.update_local_text(app)
         self.update_timer = app.after(1000, lambda: self.update(app))
 
 class WeatherForecastWidget(BaseWidget):
@@ -597,7 +603,7 @@ class CalendarWidget(BaseWidget):
         self.mark_updated()
 
     def update(self, app):
-        self._update_text()
+        self.update_local_text(app)
         self.update_timer = app.after(3600000, lambda: self.update(app)) # Update every hour
 
 class ICalWidget(BaseWidget):
@@ -841,7 +847,7 @@ class WeatherRadarWidget(BaseWidget):
 
     def cache_identity(self):
         # Size and refresh frequency do not change the radar source.
-        return RADAR_GIF_URL
+        return radar_source(self.config.get("widget_settings", {}).get(self.widget_name, {}))["url"]
 
     def get_refresh_interval(self):
         settings = self.config.get("widget_settings", {}).get(self.widget_name, {})
@@ -852,6 +858,18 @@ class WeatherRadarWidget(BaseWidget):
         return minutes * 60000
 
     def ensure_player(self, app):
+        identity = self.cache_identity()
+        if identity != self._cache_identity:
+            if self.player:
+                self.player.close()
+            self.player = None
+            self.gif_data = b""
+            self.last_updated = None
+            self.last_error = ""
+            self.showing_cached = False
+            self.refresh_in_progress = False
+            self.text = "Weather Radar\nLoading radar…"
+            self._cache_identity = identity
         if self.player is None and not self.closed:
             self.player = RadarPlayer(app, lambda data, error: self.receive_radar(app, data, error),
                                       lambda _frame: self.redraw(app))
@@ -864,16 +882,19 @@ class WeatherRadarWidget(BaseWidget):
             app.central_widget.update()
 
     def refresh_now(self, app):
-        if self.closed or self.refresh_in_progress:
+        if self.closed:
             return False
         self.ensure_player(app)
+        if self.refresh_in_progress:
+            return False
         self.refresh_in_progress = True
         self.begin_refresh()
         player = self.player
+        url = self._cache_identity
 
         def fetch():
             try:
-                data, error = download_radar(SESSION), ""
+                data, error = download_radar(SESSION, url), ""
             except Exception:
                 data, error = None, "Radar could not refresh. Check your connection and try Refresh now."
             try:
@@ -885,7 +906,7 @@ class WeatherRadarWidget(BaseWidget):
         return True
 
     def receive_radar(self, app, data, error):
-        if self.closed:
+        if self.closed or self.cache_identity() != self._cache_identity:
             return
         self.refresh_in_progress = False
         if not error and data != self.gif_data:
@@ -1524,7 +1545,7 @@ class QuotesWidget(BaseWidget):
         self.text = random.choice(DEFAULT_QUOTES)
 
     def update(self, app):
-        self._update_text()
+        self.update_local_text(app)
         # Update every 4 hours
         self.update_timer = app.after(14400000, lambda: self.update(app))
 
@@ -1536,10 +1557,17 @@ class SystemStatsWidget(BaseWidget):
 
         cpu = psutil.cpu_percent()
         mem = psutil.virtual_memory().percent
+        self.readings = [("CPU", cpu), ("RAM", mem)]
+        if self.config.get("liquid_glass"):
+            try:
+                self.readings.append(("Disk", psutil.disk_usage(os.path.abspath(os.sep)).percent))
+            except OSError:
+                pass
         self.text = f"CPU: {cpu}%\nRAM: {mem}%"
+        self.mark_updated()
 
     def update(self, app):
-        self._update_text()
+        self.update_local_text(app)
         self.update_timer = app.after(2000, lambda: self.update(app))
 
 class IPWidget(BaseWidget):
@@ -1603,7 +1631,7 @@ class MoonWidget(BaseWidget):
             self.text = "Moon: Error"
 
     def update(self, app):
-        self._update_text()
+        self.update_local_text(app)
         # Update every 4 hours
         self.update_timer = app.after(14400000, lambda: self.update(app))
 
@@ -1964,15 +1992,32 @@ class WidgetManager:
             painter.save()
             try:
                 painter.setClipRect(target)
+                glass = self.config.get("liquid_glass", False)
+                ticker = self.config.get("widget_settings", {}).get(widget_name, {}).get("style") == "Ticker"
+                media = isinstance(widget, WeatherRadarWidget) or getattr(widget, "current_photo_path", "")
+                month = app.is_month_calendar(widget_name) and getattr(widget, "month_calendar_data", None)
+                if glass and not ticker and not media and not month:
+                    draw_glass_widget(painter, target, widget, app, source)
+                    continue
+                if glass and (media or month):
+                    painter.setClipPath(panel_path(target), Qt.ClipOperation.IntersectClip)
                 if isinstance(widget, WeatherRadarWidget):
                     widget.draw_in_rect(painter, app, target)
-                elif app.is_month_calendar(widget_name) and getattr(widget, "month_calendar_data", None):
+                elif month:
                     app.draw_ical_month_widget(painter, widget_name, widget.month_calendar_data, target_rect=target)
                 else:
+                    painter.save()
                     painter.translate(target.x(), target.y())
-                    painter.scale(target.width() / source.width(), target.height() / source.height())
+                    sx, sy = target.width() / source.width(), target.height() / source.height()
+                    if not ticker:
+                        sx = sy = min(sx, sy)
+                    painter.scale(sx, sy)
                     painter.translate(-source.x(), -source.y())
                     widget.draw(painter, app)
+                    painter.restore()
+                if glass and (media or month):
+                    painter.setClipRect(target)
+                    paint_panel(painter, target, self.config, rim_only=True)
             finally:
                 painter.restore()
         return arranged

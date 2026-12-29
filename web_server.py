@@ -12,10 +12,12 @@ import pytz
 from app_version import APP_VERSION, RELEASE_NOTES
 from remote_audio import RECEIVERS
 from widget_layout import WIDGET_GAP
+from weather_radar import RADAR_SOURCES
 from widget_manager import WIDGET_CLASSES, preview_calendar
 
 
 THEME_PRESETS = {
+    "Liquid Glass": {"liquid_glass": True, "background_color": [0, 0, 0], "text_color": [224, 239, 255], "text_shadow_color": [0, 4, 12], "background_opacity": 0.35, "text_scale_multiplier": 1.0, "hide_widget_outlines": False, "font_family": "Segoe UI"},
     "Default": {"background_color": [0, 0, 0], "text_color": [255, 255, 255], "text_shadow_color": [0, 0, 0], "background_opacity": 0.0, "text_scale_multiplier": 1.0},
     "Mirror Pro": {"background_color": [10, 12, 15], "text_color": [236, 242, 248], "text_shadow_color": [4, 6, 10], "background_opacity": 0.45, "text_scale_multiplier": 1.0},
     "Black Background": {"background_color": [0, 0, 0], "text_color": [240, 240, 240], "text_shadow_color": [0, 0, 0], "background_opacity": 0.35, "text_scale_multiplier": 1.0},
@@ -90,7 +92,7 @@ addField(grid,'Shadow color',()=>{const i=document.createElement('input');i.type
 addField(grid,'Background color',()=>{const i=document.createElement('input');i.type='color';i.value=rgbToHex(config.background_color);i.oninput=e=>{config.background_color=hexToRgb(e.target.value);setDirty()};return i});
 tab.appendChild(appSection);
 const presetSection=createSection('Presets'),pg=document.createElement('div');pg.className='grid-2';presetSection.appendChild(pg);
-addField(pg,'Theme preset',()=>buildSelect(Object.keys(THEME_PRESETS),'',e=>{const p=THEME_PRESETS[e.target.value];if(p){Object.assign(config,JSON.parse(JSON.stringify(p)));renderAppearanceTab()}},true));
+addField(pg,'Theme preset',()=>buildSelect(Object.keys(THEME_PRESETS),'',e=>{const p=THEME_PRESETS[e.target.value];if(p){Object.assign(config,{liquid_glass:false},JSON.parse(JSON.stringify(p)));renderAppearanceTab()}},true));
 addField(pg,'Readability preset',()=>buildSelect(ACCESSIBILITY_PRESETS,'',e=>{const n=e.target.value;if(!n)return;if(n==='Night Mode'){config.text_scale_multiplier=1.0;config.text_color=[255,80,80];config.text_shadow_color=[0,0,0];config.background_opacity=Math.max(0.2,config.background_opacity||0)}else if(n==='Matrix Mode'){config.text_scale_multiplier=1.0;config.text_color=[80,255,120];config.text_shadow_color=[0,0,0];config.background_opacity=Math.max(0.25,config.background_opacity||0)}else{config.text_scale_multiplier=n.includes('Large')?1.3:1.0;if(n.includes('High Contrast')){config.text_color=[255,255,0];config.text_shadow_color=[0,0,0];config.background_opacity=Math.max(0.2,config.background_opacity||0)}}renderAppearanceTab()},true));
 tab.appendChild(presetSection);
 """
@@ -127,7 +129,19 @@ addField(lg,'Conditional visibility',()=>buildInput('checkbox',layout.visibility
 addField(lg,'Visible from',()=>buildInput('text',layout.visibility_rules?.start_time||'',e=>{config.widget_positions[widgetName].visibility_rules=config.widget_positions[widgetName].visibility_rules||{};config.widget_positions[widgetName].visibility_rules.start_time=e.target.value}));
 addField(lg,'Visible to',()=>buildInput('text',layout.visibility_rules?.end_time||'',e=>{config.widget_positions[widgetName].visibility_rules=config.widget_positions[widgetName].visibility_rules||{};config.widget_positions[widgetName].visibility_rules.end_time=e.target.value}));
 addField(lg,'Days',()=>buildInput('text',(layout.visibility_rules?.days||[]).join(', '),e=>{config.widget_positions[widgetName].visibility_rules=config.widget_positions[widgetName].visibility_rules||{};config.widget_positions[widgetName].visibility_rules.days=e.target.value.split(',').map(v=>v.trim()).filter(Boolean)}));layoutDetails.appendChild(lg);
-const settingsTitle=document.createElement('h3');settingsTitle.textContent='Content';editor.appendChild(settingsTitle);const sg=document.createElement('div');sg.className='grid-2';const isSports=widgetName.split('_')[0]==='sports',isCalendar=['ical','dailyagenda','commute'].includes(widgetName.split('_')[0]);if(isSports)editor.appendChild(createSportsEditor(settings,widgetName));if(isCalendar)editor.appendChild(createCalendarEditor(settings,widgetName));for(const key of Object.keys(settings).sort()){if(key==='minimum_text_size'||(isSports&&key==='configs')||(isCalendar&&['feeds','urls'].includes(key)))continue;if(key==='timezone'){addField(sg,'Timezone',()=>buildSelect([{value:'',label:'Use application timezone'},...(meta.timezones||[])],settings.timezone||'',e=>{settings.timezone=e.target.value}));continue}addField(sg,humanizeKey(key),()=>isSports&&key==='style'?buildSelect(['Normal','Ticker'],settings[key],e=>{settings[key]=e.target.value}):createGenericValueEditor(settings[key],newValue=>{config.widget_settings[widgetName][key]=newValue},{forceJson:key==='feeds',key:`${widgetName}.${key}`}))}editor.appendChild(sg);editor.appendChild(layoutDetails)}else{const empty=document.createElement('p');empty.className='empty-state';empty.textContent='Your display has no widgets yet. Choose a widget type above to get started.';editor.appendChild(empty)}
+const settingsTitle=document.createElement('h3');settingsTitle.textContent='Content';editor.appendChild(settingsTitle);
+const sg=document.createElement('div');sg.className='grid-2';
+const isSports=widgetName.split('_')[0]==='sports',isCalendar=['ical','dailyagenda','commute'].includes(widgetName.split('_')[0]),isRadar=widgetName.split('_')[0]==='weatherradar';
+if(isSports)editor.appendChild(createSportsEditor(settings,widgetName));
+if(isCalendar)editor.appendChild(createCalendarEditor(settings,widgetName));
+if(isRadar)addField(sg,'Radar',()=>buildSelect(meta.radar_sources||[],settings.source||'national',e=>{settings.source=e.target.value}));
+for(const key of Object.keys(settings).sort()){
+  if(key==='minimum_text_size'||(isSports&&key==='configs')||(isRadar&&key==='source')||(isCalendar&&['feeds','urls'].includes(key)))continue;
+  if(key==='timezone'){addField(sg,'Timezone',()=>buildSelect([{value:'',label:'Use application timezone'},...(meta.timezones||[])],settings.timezone||'',e=>{settings.timezone=e.target.value}));continue}
+  addField(sg,humanizeKey(key),()=>isSports&&key==='style'?buildSelect(['Normal','Ticker'],settings[key],e=>{settings[key]=e.target.value}):createGenericValueEditor(settings[key],newValue=>{config.widget_settings[widgetName][key]=newValue},{forceJson:key==='feeds',key:`${widgetName}.${key}`}))
+}
+editor.appendChild(sg);editor.appendChild(layoutDetails)
+}else{const empty=document.createElement('p');empty.className='empty-state';empty.textContent='Your display has no widgets yet. Choose a widget type above to get started.';editor.appendChild(empty)}
 tab.appendChild(widgets);
 """
 
@@ -366,9 +380,16 @@ function resizeOverlay(){
   if(!streamInterval&&!draggedEl)renderPreviewWidgets();
 }
 function sortedWidgetNames(){return Object.keys(config.widget_positions||{}).sort((a,b)=>((config.widget_positions[a]?.z||0)-(config.widget_positions[b]?.z||0))||a.localeCompare(b))}
+function layoutFrameSignature(name){
+  const p=config.widget_positions[name],s=config.widget_settings?.[name]||{};
+  return [p.x??0.5,p.y??0.5,p.anchor??'nw',p.width??0.18,p.height??0.08,p.fixed_size??false,
+    p.fit_scale_x??1,p.fit_scale_y??1,p.page??'default',s.font_scale??1,s.image_scale??0.45,s.style??''];
+}
 function previewWidgetRect(name){
   if(previewRects[name])return {...previewRects[name]};
   const position=config.widget_positions[name],snapshot=meta.widget_bounds;
+  const frame=position.display_frame;
+  if(frame&&!frame.glass_slot&&JSON.stringify(frame.signature)===JSON.stringify(layoutFrameSignature(name)))return {x:frame.x,y:frame.y,width:frame.width,height:frame.height};
   const measured=snapshot?.page===(config.active_page||'default')?snapshot.widgets?.[name]:null;
   if(measured&&measured.position.anchor===(position.anchor||'nw'))return {
     x:measured.x+(position.x||0)-measured.position.x,y:measured.y+(position.y||0)-measured.position.y,
@@ -433,6 +454,9 @@ function applyPreviewRect(name,rect){
     position.x=measured.position.x+rect.x-measured.raw_x;position.y=measured.position.y+rect.y-measured.raw_y;
     position.fit_scale_x=rect.width/measured.raw_width;position.fit_scale_y=rect.height/measured.raw_height;
   }else{position.x+=(rect.x-old.x);position.y+=(rect.y-old.y)}
+  for(const axis of ['x','y'])position[axis]=Math.max(0,Math.min(1,position[axis]));
+  for(const axis of ['x','y'])if(position[`fit_scale_${axis}`]!==undefined)position[`fit_scale_${axis}`]=Math.max(.001,Math.min(4,position[`fit_scale_${axis}`]));
+  position.display_frame={...rect,signature:layoutFrameSignature(name)};
   previewRects[name]={...rect};
 }
 function freezePreviewLayout(){for(const name of sortedWidgetNames())if(previewWidgetVisible(name))applyPreviewRect(name,previewWidgetRect(name))}
@@ -539,7 +563,8 @@ function updateDrag(event){
       freezePreviewLayout();applyPreviewRect(name,resized.rect);setDirty();
     }else{
     let ratio=Math.max(0.5,Math.min(3,1+(ticker?deltaY/h:(deltaX*w+deltaY*h)/(w*w+h*h))));
-    const measured=meta.widget_bounds.widgets[name];ratio=Math.min(ratio,4*measured.raw_height/start.height,ticker?Infinity:4*measured.raw_width/start.width);
+    const measured=meta.widget_bounds.widgets[name];
+    if(!config.liquid_glass||ticker)ratio=Math.min(ratio,4*measured.raw_height/start.height,ticker?Infinity:4*measured.raw_width/start.width);
     const rectangle=r=>({...start,width:ticker?start.width:start.width*r,height:start.height*r});
     if(!rectFits(name,rectangle(ratio))){blocked=true;let low=1,high=ratio;for(let i=0;i<24;i++){const middle=(low+high)/2;if(rectFits(name,rectangle(middle)))low=middle;else high=middle}ratio=low}
     if(Math.abs(ratio-1)>1e-8||JSON.stringify(layoutSnapshot())!==JSON.stringify(dragState.before)){freezePreviewLayout();applyPreviewRect(name,rectangle(ratio));setDirty()}
@@ -771,6 +796,7 @@ def _build_state(app):
             "widget_pages": {name: layout.get("page", "default") for name, layout in config.get("widget_positions", {}).items()},
             "widget_bounds": getattr(app, "preview_widget_bounds", {}),
             "widget_gap": WIDGET_GAP,
+            "radar_sources": [{"value": key, "label": info["label"]} for key, info in RADAR_SOURCES.items()],
             "remote_audio_receivers": RECEIVERS,
             "widget_statuses": {name: app.get_widget_status(name) for name in config.get("widget_positions", {})},
             "remote_audio_status": app.remote_audio_manager.status() if hasattr(app, "remote_audio_manager") else {},

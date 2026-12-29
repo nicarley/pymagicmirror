@@ -22,7 +22,7 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["Main", "widget_manager", "widget_layout", "web_server", "remote_audio", "app_version", "config_store", "calendar_service", "media_pipeline", "youtube_playback", "weather_radar"]
+py-modules = ["Main", "widget_manager", "widget_layout", "web_server", "remote_audio", "app_version", "config_store", "calendar_service", "media_pipeline", "youtube_playback", "weather_radar", "liquid_glass", "glass_weather", "glass_sky"]
 
 [tool.setuptools.dynamic]
 version = {attr = "app_version.APP_VERSION"}

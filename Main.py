@@ -1,4 +1,5 @@
 import sys
+from copy import deepcopy
 from html import escape
 import json
 import os
@@ -41,6 +42,9 @@ from remote_audio import RECEIVERS, RemoteAudioManager, default_remote_audio_con
 import web_server
 from widget_layout import arrange_widgets, resize_widget_rect, guided_group_move, arrange_selection, layout_fits, paginate_widgets, wrapped_text_lines, resize_calendar_rect
 from youtube_playback import normalize_youtube_url, open_youtube_source, preferred_stream_urls
+from weather_radar import RADAR_SOURCES
+from widget_layout import glass_frames, layout_frame_signature, saved_widget_frame
+from liquid_glass import paint_panel
 import calendar
 
 # ensure requests and feedparser see a CA bundle in a bundled app
@@ -49,43 +53,8 @@ os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
 
 CONFIG_FILE = "config.json"
 
-THEME_PRESETS = {
-    "Default": {
-        "background_color": [0, 0, 0],
-        "text_color": [255, 255, 255],
-        "text_shadow_color": [0, 0, 0],
-        "background_opacity": 0.0,
-        "text_scale_multiplier": 1.0,
-    },
-    "Mirror Pro": {
-        "background_color": [10, 12, 15],
-        "text_color": [236, 242, 248],
-        "text_shadow_color": [4, 6, 10],
-        "background_opacity": 0.45,
-        "text_scale_multiplier": 1.0,
-    },
-    "Black Background": {
-        "background_color": [0, 0, 0],
-        "text_color": [240, 240, 240],
-        "text_shadow_color": [0, 0, 0],
-        "background_opacity": 0.35,
-        "text_scale_multiplier": 1.0,
-    },
-    "High Contrast": {
-        "background_color": [0, 0, 0],
-        "text_color": [255, 255, 0],
-        "text_shadow_color": [0, 0, 0],
-        "background_opacity": 0.25,
-        "text_scale_multiplier": 1.2,
-    },
-    "Soft Glass": {
-        "background_color": [18, 24, 32],
-        "text_color": [235, 245, 255],
-        "text_shadow_color": [10, 10, 14],
-        "background_opacity": 0.18,
-        "text_scale_multiplier": 1.0,
-    },
-}
+THEME_PRESETS = web_server.THEME_PRESETS
+GLASS_TEMPLATE = "Liquid Glass"
 
 WIDGET_DISPLAY_NAMES = {
     "time": "Time",
@@ -129,7 +98,7 @@ WIDGET_DEFAULT_SETTINGS = {
     },
     "rss": {"urls": [], "style": "Normal", "title": "", "article_count": 5, "ticker_speed": 2},
     "weatherforecast": {"location": "Salem, IL", "style": "Normal"},
-    "weatherradar": {"refresh_minutes": 5, "image_scale": 0.45},
+    "weatherradar": {"source": "national", "refresh_minutes": 5, "image_scale": 0.45},
     "worldclock": {"timezone": "UTC"},
     "sports": {"configs": [], "style": "Normal", "timezone": "UTC", "ticker_speed": 2},
     "stock": {"symbols": ["AAPL", "GOOG"], "api_key": "", "style": "Normal", "ticker_speed": 2},
@@ -424,16 +393,18 @@ QToolTip { background: @surface; color: @text; border: 1px solid @border; paddin
 
 OVERLAY_BUTTON_QSS = """
 QPushButton {
-    background: rgba(28, 28, 32, 235);
-    border: 1px solid rgba(255, 255, 255, 115);
-    border-radius: 20px;
-    color: white;
+    background: qlineargradient(x1: 0, y1: 0, x2: 0.2, y2: 1,
+        stop: 0 rgba(44, 61, 82, 222), stop: 1 rgba(14, 23, 38, 214));
+    border: 1px solid rgba(180, 217, 255, 100);
+    border-top-color: rgba(214, 237, 255, 165);
+    border-radius: 21px;
+    color: #e3f1ff;
     font-size: 11pt;
     font-weight: 600;
     padding: 0 18px;
 }
 QPushButton:hover {
-    background: rgba(52, 52, 58, 245);
+    background: rgba(53, 79, 108, 235);
     border-color: rgba(255, 255, 255, 180);
 }
 QPushButton:pressed {
@@ -504,6 +475,71 @@ def default_layout_meta():
         "group": "",
         "visibility_rules": default_visibility_rules(),
     }
+
+
+def install_glass_layout(config):
+    """Add an editable mirror page without replacing the user's existing widgets."""
+    positions = config["widget_positions"]
+    settings = config["widget_settings"]
+    page = config["active_page"]
+    for position in positions.values():
+        frame = position.get("display_frame")
+        if isinstance(frame, dict) and frame.get("glass_slot"):
+            config["active_page"] = position.get("page", "default")
+            return
+    if any(p.get("page", "default") == page for p in positions.values()):
+        page = GLASS_TEMPLATE
+        if page not in config["layout_pages"]:
+            config["layout_pages"].append(page)
+        config["active_page"] = page
+        if any(p.get("page") == page for p in positions.values()):
+            return
+
+    def source(kind):
+        return next((settings[name] for name in positions
+                     if name.startswith(kind + "_") and settings.get(name)), {})
+
+    # Daily Agenda can already use the configured iCal feeds. Keep credentials
+    # in one place, and show the local month on mirrors with no calendar feed.
+    agenda = {"max_events": 5, "days_ahead": 7}
+    feeds = collect_ical_feeds(config, "dailyagenda")
+    if not feeds:
+        previous = source("dailyagenda")
+        agenda["urls"] = deepcopy(previous.get("urls") or previous.get("feeds") or [])
+        feeds = agenda["urls"]
+    weather = source("weatherforecast")
+    sun = source("sunrise") or source("sunrisesunset")
+    rss = next((settings[name] for name in positions if name.startswith("rss_")
+                and settings.get(name, {}).get("urls")), None)
+    slots = {
+        "date": ("date", {"format": "%A %d %B"}),
+        "time": ("time", {"format": "24h"}),
+        "calendar": ("dailyagenda", agenda) if feeds else ("calendar", {}),
+        "weather": ("weatherforecast", {"location": weather.get("location", "Salem, IL")}),
+        "moon": ("moon", {}),
+        "quotes": ("quotes", {}),
+        "system": ("system", {}),
+        "sun": ("sunrise", {key: sun[key] for key in ("lat", "lon") if key in sun}),
+    }
+    if rss:
+        slots["news"] = ("rss", {"urls": list(rss["urls"]), "title": rss.get("title") or "Headlines",
+                                "article_count": 1, "max_width_chars": 150})
+
+    # Seed regular positions for the editor. Until the first manual edit,
+    # the saved area follows the viewport instead of a fixed aspect ratio.
+    frames = glass_frames(1920, 1080, bool(rss))
+    for slot, (kind, overrides) in slots.items():
+        index = 1
+        while f"{kind}_{index}" in positions:
+            index += 1
+        name = f"{kind}_{index}"
+        settings[name] = deepcopy({**WIDGET_DEFAULT_SETTINGS.get(kind, {}), **overrides})
+        rect = frames[slot]
+        layout = {**default_layout_meta(), "page": page, "anchor": "nw",
+                  "x": rect.x() / 1920, "y": rect.y() / 1080}
+        layout["display_frame"] = {"glass_slot": slot, "news": bool(rss),
+                                   "signature": layout_frame_signature(layout, settings[name])}
+        positions[name] = layout
 
 
 class BaseMediaBackend:
@@ -813,7 +849,7 @@ class OnboardingDialog(DesignDialog):
         if self.parent and hasattr(self.parent, "get_available_template_names"):
             self.template_combo.addItems(self.parent.get_available_template_names())
         else:
-            self.template_combo.addItems(["Today", "Minimal Clock", "Daily Dashboard", "News Wall"])
+            self.template_combo.addItems([GLASS_TEMPLATE, "Today", "Minimal Clock", "Daily Dashboard", "News Wall"])
         form.addRow("Starter template:", self.template_combo)
 
         scroll = QScrollArea()
@@ -849,7 +885,7 @@ class OnboardingDialog(DesignDialog):
         distance_scale = {"Close": 1.0, "Medium": 1.15, "Far": 1.3}
         cfg["text_scale_multiplier"] = distance_scale.get(self.distance_combo.currentText(), 1.0)
         cfg["active_page"] = "photo-frame" if self.room_combo.currentText() == "Living Room" else "default"
-        self.parent.apply_template(self.template_combo.currentText())
+        self.parent.apply_template(self.template_combo.currentText(), apply_theme=False)
 
 class SettingsDialog(DesignDialog):
     sports_teams_loaded = Signal(str, object, bool)
@@ -1304,6 +1340,8 @@ class SettingsDialog(DesignDialog):
 
         self.theme_combo = QComboBox()
         self.theme_combo.addItems(list(THEME_PRESETS.keys()))
+        self.theme_combo.setPlaceholderText("Choose a preset")
+        self.theme_combo.setCurrentIndex(-1)
         self.theme_combo.currentTextChanged.connect(self.live_update_theme_preset)
         theme_layout.addRow("Theme Preset:", self.theme_combo)
 
@@ -1383,7 +1421,7 @@ class SettingsDialog(DesignDialog):
 
         template_group = QGroupBox("Layout Templates")
         template_group_layout = QVBoxLayout(template_group)
-        template_note = QLabel("Built-in templates add widgets to the active page. Saved templates restore the layout across all pages.")
+        template_note = QLabel("Liquid Glass opens a responsive layout on a separate page if this one is in use. Other built-in templates add widgets here. Saved templates restore all pages.")
         template_note.setWordWrap(True)
         template_group_layout.addWidget(template_note)
 
@@ -1897,11 +1935,17 @@ class SettingsDialog(DesignDialog):
         preset = THEME_PRESETS.get(name)
         if not preset:
             return
-        for k, v in preset.items():
-            self.config[k] = v
+        self.config.update(liquid_glass=False)
+        self.config.update(preset)
+        self.sync_appearance_controls()
+        self.parent.invalidate_text_overlay()
+        self.parent.central_widget.update()
+
+    def sync_appearance_controls(self):
+        self.font_combo.setCurrentText(self.config["font_family"])
+        self.hide_widget_outlines_check.setChecked(self.config.get("hide_widget_outlines", False))
         self.opacity_slider.setValue(int(self.config.get("background_opacity", 0.0) * 100))
         self.text_size_slider.setValue(int(self.config.get("text_scale_multiplier", 1.0) * 100))
-        self.parent.central_widget.update()
 
     def live_update_accessibility(self, name):
         if name == "Night Mode":
@@ -2552,6 +2596,10 @@ class SettingsDialog(DesignDialog):
     def apply_selected_template(self):
         self.save_current_widget_ui_to_config()
         self.parent.apply_template(self.template_combo.currentText())
+        if self.template_combo.currentText() == GLASS_TEMPLATE:
+            self.sync_appearance_controls()
+            self.theme_combo.setCurrentText(GLASS_TEMPLATE)
+            self.refresh_context_header()
         self.refresh_widget_list(save_current=False)
         self.refresh_page_manager()
 
@@ -3352,11 +3400,12 @@ class SettingsDialog(DesignDialog):
             add_row("Max Width (chars):", entry)
 
         elif widget_type == "weatherradar":
-            source = QLabel('Animated NOAA radar for the contiguous United States. '
-                            '<a href="https://radar.weather.gov/ridge/standard/CONUS_loop.gif">Open radar GIF</a>')
-            source.setWordWrap(True)
-            source.setOpenExternalLinks(True)
-            self.widget_settings_layout.addWidget(source)
+            source = QComboBox(); source.setObjectName("radar_source_combo")
+            for key, info in RADAR_SOURCES.items():
+                source.addItem(info["label"], key)
+            source.setCurrentIndex(max(0, source.findData(settings.get("source", "national"))))
+            source.currentIndexChanged.connect(self.save_current_widget_ui_to_config)
+            add_row("Radar:", source)
             refresh = QSpinBox(); refresh.setObjectName("radar_refresh_minutes")
             refresh.setRange(1, 60)
             refresh.setValue(settings.get("refresh_minutes", 5))
@@ -3735,6 +3784,14 @@ class SettingsDialog(DesignDialog):
                 try: settings["max_width_chars"] = int(entry.text())
                 except ValueError: pass
         elif widget_type == "weatherradar":
+            source = self.widget_settings_area.findChild(QComboBox, "radar_source_combo")
+            if source:
+                changed = settings.get("source", "national") != source.currentData()
+                if changed:
+                    self.parent.remember_layout_regions()
+                settings["source"] = source.currentData()
+                if changed:
+                    self.parent.widget_manager.widgets[widget_name].refresh_now(self.parent)
             refresh = self.widget_settings_area.findChild(QSpinBox, "radar_refresh_minutes")
             if refresh: settings["refresh_minutes"] = refresh.value()
             scale = self.widget_settings_area.findChild(QSlider, "radar_scale_slider")
@@ -3961,16 +4018,33 @@ class MagicMirrorApp(QMainWindow):
             scaled = pixmap.scaled(target_rect.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             x = target_rect.x() + (target_rect.width() - scaled.width()) // 2
             y = target_rect.y() + (target_rect.height() - scaled.height()) // 2
-            painter.drawPixmap(x, y, scaled)
-            return
-        scaled = pixmap.scaled(target_rect.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-        crop_x = float(self.config.get("background_crop_x", 0.5) or 0.5)
-        crop_y = float(self.config.get("background_crop_y", 0.5) or 0.5)
-        max_x = max(0, scaled.width() - target_rect.width())
-        max_y = max(0, scaled.height() - target_rect.height())
-        src_x = int(max_x * max(0.0, min(1.0, crop_x)))
-        src_y = int(max_y * max(0.0, min(1.0, crop_y)))
-        painter.drawPixmap(target_rect, scaled, QRect(src_x, src_y, target_rect.width(), target_rect.height()))
+            target = QRect(x, y, scaled.width(), scaled.height())
+            source = scaled.rect()
+        else:
+            scaled = pixmap.scaled(target_rect.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            crop_x = float(self.config.get("background_crop_x", 0.5))
+            crop_y = float(self.config.get("background_crop_y", 0.5))
+            max_x = max(0, scaled.width() - target_rect.width())
+            max_y = max(0, scaled.height() - target_rect.height())
+            src_x = int(max_x * max(0.0, min(1.0, crop_x)))
+            src_y = int(max_y * max(0.0, min(1.0, crop_y)))
+            target = target_rect
+            source = QRect(src_x, src_y, target_rect.width(), target_rect.height())
+        painter.drawPixmap(target, scaled, source)
+        if self.config.get("liquid_glass") and not target_rect.isEmpty():
+            # Downsample once for all frosted panels. Reuse still images across
+            # clock updates and never read back from the screen or graphics card.
+            key = (pixmap.cacheKey(), target_rect.size(), target, source, self.config["background_opacity"])
+            if key != getattr(self, "_glass_key", None):
+                blur = QPixmap(max(1, target_rect.width() // 24), max(1, target_rect.height() // 24))
+                blur.fill(Qt.GlobalColor.black)
+                with QPainter(blur) as sample:
+                    sample.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                    sample.setWindow(target_rect)
+                    sample.setOpacity(1. - self.config["background_opacity"])
+                    sample.drawPixmap(target, scaled, source)
+                self.glass_backdrop = blur, target_rect.size()
+                self._glass_key = key
 
     def draw_widget_layer(self, painter):
         self.draw_all_widgets(painter)
@@ -4247,6 +4321,7 @@ class MagicMirrorApp(QMainWindow):
 
     def get_builtin_template_map(self):
         return {
+            GLASS_TEMPLATE: ["date", "time", "calendar", "weatherforecast", "moon", "quotes", "system", "sunrise"],
             "Today": ["time", "date", "weatherforecast", "dailyagenda"],
             "Minimal Clock": ["time", "date"],
             "Daily Dashboard": ["time", "date", "weatherforecast", "dailyagenda", "commute"],
@@ -4300,10 +4375,19 @@ class MagicMirrorApp(QMainWindow):
         except Exception:
             return False
 
-    def apply_template(self, template_name):
+    def apply_template(self, template_name, *, apply_theme=True):
         # Built-in templates are additive safety presets; custom templates restore exact saved set.
         template_map = self.get_builtin_template_map()
         if template_name in self.config.get("disabled_builtin_templates", []):
+            return
+        if template_name == GLASS_TEMPLATE:
+            self.cancel_layout_gesture()
+            install_glass_layout(self.config)
+            if apply_theme:
+                self.config.update(THEME_PRESETS[GLASS_TEMPLATE])
+            self.widget_manager.load_widgets()
+            self.invalidate_text_overlay()
+            self.central_widget.update()
             return
         if template_name not in template_map:
             path = os.path.join(self._templates_dir(), f"{template_name}.json")
@@ -4449,6 +4533,7 @@ class MagicMirrorApp(QMainWindow):
             "prefer_gpu_acceleration": False,
             "sharp_text_mode": False,
             "hide_widget_outlines": False,
+            "liquid_glass": False,
             "snap_to_grid": True,
             "grid_size": 0.01,
             "onboarding_completed": False,
@@ -4506,7 +4591,7 @@ class MagicMirrorApp(QMainWindow):
 
         for bool_key in ("mirror_video", "fullscreen", "web_server_enabled", "low_power_mode", "snap_to_grid", "auto_relaunch_on_crash", "onboarding_completed", "hide_widget_outlines"):
             config[bool_key] = bool(config.get(bool_key))
-        for bool_key in ("config_backups_enabled", "scene_schedule_enabled"):
+        for bool_key in ("config_backups_enabled", "scene_schedule_enabled", "liquid_glass"):
             config[bool_key] = bool(config.get(bool_key))
 
         config["web_server_host"] = str(config.get("web_server_host") or "127.0.0.1").strip() or "127.0.0.1"
@@ -4841,6 +4926,7 @@ class MagicMirrorApp(QMainWindow):
     def save_config(self, create_backup=True):
         with QMutexLocker(self.config_mutex):
             try:
+                self.remember_layout_regions()
                 self.migrate_config_schema()
                 if create_backup:
                     self.create_config_backup()
@@ -4851,6 +4937,7 @@ class MagicMirrorApp(QMainWindow):
 
     def setup_camera(self):
         mode = self.config.get("background_mode", "None")
+        self.glass_backdrop = self._glass_key = None
         self.frame_pipeline.invalidate()
         self._last_background_image_key = None
         if getattr(self, "timer", None):
@@ -5345,19 +5432,30 @@ class MagicMirrorApp(QMainWindow):
         raw = {name: rect for name, rect in raw.items() if rect and not rect.isEmpty()}
         locked = tuple(name for name in raw if self.get_widget_layout(name).get("locked"))
         tickers = tuple(name for name in raw if self.config.get("widget_settings", {}).get(name, {}).get("style") == "Ticker")
+        size = self.central_widget.size()
         desired = {}
+        saved = []
         for name, rect in raw.items():
             layout = self.get_widget_layout(name)
+            frame = saved_widget_frame(layout, self.config.get("widget_settings", {}).get(name, {}),
+                                       size.width(), size.height())
+            if frame is not None:
+                desired[name] = frame
+                saved.append(name)
+                continue
             desired[name] = QRect(rect.x(), rect.y(),
                                   rect.width() if name in tickers else max(1, int(rect.width() * layout["fit_scale_x"] + 1e-6)),
                                   max(1, int(rect.height() * layout["fit_scale_y"] + 1e-6)))
         moving = self.drag_data.get("widget")
-        size = self.central_widget.size()
-        key = (size.width(), size.height(), locked, tickers, moving,
+        key = (size.width(), size.height(), locked, tickers, moving, tuple(saved),
                tuple((name, rect.getRect()) for name, rect in desired.items()))
         if getattr(self, "_arranged_layout_key", None) != key:
-            self._arranged_layout = arrange_widgets(desired, size.width(), size.height(),
-                                                    locked=locked, tickers=tickers, moving=moving)
+            if len(saved) == len(desired) and layout_fits(desired, self.central_widget.rect(), gap=0):
+                # Gaps scale with the saved page too; do not repack a smaller screen.
+                self._arranged_layout = desired
+            else:
+                self._arranged_layout = arrange_widgets(desired, size.width(), size.height(),
+                                                        locked=(*saved, *locked), tickers=tickers, moving=moving)
             self._arranged_layout_key = key
         return raw, self._arranged_layout
 
@@ -5382,6 +5480,14 @@ class MagicMirrorApp(QMainWindow):
         if not widget:
             return None
         widget_type = widget_name.split("_")[0]
+
+        position = self.config["widget_positions"].get(widget_name, {})
+        frame = position.get("display_frame")
+        if self.config.get("liquid_glass") and isinstance(frame, dict) and frame.get("glass_slot"):
+            area = saved_widget_frame(position, self.config["widget_settings"].get(widget_name, {}),
+                                      self.central_widget.width(), self.central_widget.height())
+            if area is not None:
+                return area
 
         if widget_type == "weatherradar":
             return widget.measure_rect(self)
@@ -5556,8 +5662,11 @@ class MagicMirrorApp(QMainWindow):
             y = strip_rect.top() + strip_rect.height() / 2
             painter.save()
             painter.setClipRect(strip_rect)
-            painter.fillRect(strip_rect, QColor(8, 10, 14, 185))
-            if not self.config.get("hide_widget_outlines", False):
+            if self.config.get("liquid_glass"):
+                paint_panel(painter, strip_rect, self.config)
+            else:
+                painter.fillRect(strip_rect, QColor(8, 10, 14, 185))
+            if not self.config.get("liquid_glass") and not self.config.get("hide_widget_outlines", False):
                 painter.setPen(QColor(255, 255, 255, 28))
                 painter.drawLine(strip_rect.left(), strip_rect.top(), strip_rect.right(), strip_rect.top())
                 painter.drawLine(strip_rect.left(), strip_rect.bottom(), strip_rect.right(), strip_rect.bottom())
@@ -5698,9 +5807,12 @@ class MagicMirrorApp(QMainWindow):
             x0, y0 = target_rect.x(), target_rect.y()
         panel_rect = QRect(int(x0), int(y0), int(outer_w), int(outer_h))
 
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(QColor(0, 0, 0, 120)))
-        painter.drawRoundedRect(panel_rect, 12, 12)
+        if self.config.get("liquid_glass"):
+            paint_panel(painter, panel_rect, self.config, self.glass_backdrop)
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(0, 0, 0, 120)))
+            painter.drawRoundedRect(panel_rect, 12, 12)
 
         c_text = self.config.get("text_color", [255, 255, 255])
         c_shadow = self.config.get("text_shadow_color", [0, 0, 0])
@@ -5955,17 +6067,46 @@ class MagicMirrorApp(QMainWindow):
         self.central_widget.update()
         self.setFocus()
 
+    def remember_layout_regions(self):
+        """Capture legacy/edited areas before saving or replacing live widgets."""
+        manager = getattr(self, "widget_manager", None)
+        if not manager or not manager.widgets or self.drag_data.get("widget"):
+            return
+        width, height = self.central_widget.width(), self.central_widget.height()
+        if width <= 0 or height <= 0:
+            return
+        for name, rect in self.get_widget_layout_rects()[1].items():
+            layout = self.get_widget_layout(name)
+            settings = self.config.get("widget_settings", {}).get(name, {})
+            if saved_widget_frame(layout, settings, width, height) is None:
+                # Empty startup placeholders are not a useful permanent content area.
+                if not manager.widgets[name].text:
+                    continue
+                self.remember_widget_region(name, rect)
+
+    def remember_widget_region(self, name, rect):
+        width, height = self.central_widget.width(), self.central_widget.height()
+        if rect.isEmpty() or width <= 0 or height <= 0:
+            return
+        layout = self.get_widget_layout(name)
+        layout["display_frame"] = {
+            "x": rect.x() / width, "y": rect.y() / height,
+            "width": rect.width() / width, "height": rect.height() / height,
+            "signature": layout_frame_signature(layout, self.config.get("widget_settings", {}).get(name, {})),
+        }
+
     def store_displayed_layout(self, rects):
         for key, target in rects.items():
             raw = self.measure_widget_bbox(key)
             if not raw:
                 continue
             layout = self.get_widget_layout(key)
-            layout["fit_scale_x"] = target.width() / max(1, raw.width())
-            layout["fit_scale_y"] = target.height() / max(1, raw.height())
+            layout["fit_scale_x"] = max(0.001, min(4.0, target.width() / max(1, raw.width())))
+            layout["fit_scale_y"] = max(0.001, min(4.0, target.height() / max(1, raw.height())))
             for axis, delta, extent in (("x", target.x() - raw.x(), self.central_widget.width()),
                                        ("y", target.y() - raw.y(), self.central_widget.height())):
-                layout[axis] = (int(layout[axis] * extent) + delta + 1e-6) / max(1, extent)
+                layout[axis] = max(0.0, min(1.0, (int(layout[axis] * extent) + delta + 1e-6) / max(1, extent)))
+            self.remember_widget_region(key, target)
 
     def arrange_selected_widgets(self, operation):
         if self.drag_data.get("widget"):
@@ -6163,6 +6304,7 @@ class MagicMirrorApp(QMainWindow):
             self.widget_resize_hitboxes = {}
             self.add_widget_button_rect = None
             # Rebuild with the edited settings, retain cached content, and refresh every widget.
+            self.remember_layout_regions()
             self.widget_manager.config = self.config
             self.widget_manager.load_widgets()
         self.refresh_overlay_buttons()

@@ -33,7 +33,8 @@ The application creates `config.json` the first time it saves its settings. A we
 - Layout management:
   - drag widgets in edit mode
   - smooth corner resizing with stationary neighbors and overlap limits; press `Esc` to cancel a resize
-  - automatic spacing prevents widget overlap as content or screen size changes; crowded layouts scale down to fit
+  - saved widget areas preserve the page arrangement across reloads and screen sizes; content scales to fit
+  - automatic spacing resolves overlap when adding or deliberately resizing widgets
   - per-widget anchor, size, z-index, lock, and grouping
   - multiple layout pages: `default`, `morning`, `evening`, `work`, `photo-frame`
   - conditional widget visibility rules by time/day/background mode
@@ -58,7 +59,7 @@ The application creates `config.json` the first time it saves its settings. A we
 - `dailyagenda`
 - `commute`
 - `weatherforecast`
-- `weatherradar` (animated NOAA radar)
+- `weatherradar` (animated NOAA national or St. Louis/KLSX radar)
 - `rss`
 - `sports`
 - `stock`
@@ -284,3 +285,9 @@ In the web manager, switching to a different page hides the old page image and e
 - Fix removing widgets from desktop settings: the old editor no longer recreates deleted widgets when the list refreshes or settings are saved.
 - Keep the next widget selected after removal and clear the editor when the last widget is removed.
 - Ignore stale layout/status lookups and cancel active layout gestures when removing a widget, including through the web manager.
+
+### Version 26.11.12.1
+
+- In Weather Radar settings, choose **National radar (CONUS)** or **St. Louis radar (KLSX)**. Both desktop settings and the web manager save the selection. Existing radar widgets keep the national feed until changed. Switching sources clears the previous source's animation, including pending downloads.
+- Saved layouts now retain each widget's screen area across reloads, page switches, content refreshes, and different window sizes. Text and images scale proportionally within those areas; calendars continue to fit their grids and tickers keep their full-width strips.
+- For an existing layout, finish Edit layout with **Done**, or save settings once, to retain its displayed areas. Dragging, resizing, and layout controls still allow deliberate changes.

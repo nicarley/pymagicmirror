@@ -7,13 +7,22 @@ from PySide6.QtGui import QMovie
 
 
 RADAR_GIF_URL = "https://radar.weather.gov/ridge/standard/CONUS_loop.gif"
+RADAR_SOURCES = {
+    "national": {"label": "National radar (CONUS)", "url": RADAR_GIF_URL},
+    "klsx": {"label": "St. Louis radar (KLSX)",
+             "url": "https://radar.weather.gov/ridge/standard/KLSX_loop.gif"},
+}
 MAX_GIF_BYTES = 16 * 1024 * 1024
 
 
-def download_radar(session):
+def radar_source(settings):
+    return RADAR_SOURCES.get(str(settings.get("source", "national")), RADAR_SOURCES["national"])
+
+
+def download_radar(session, url=RADAR_GIF_URL):
     # Stream with both a size limit and an overall deadline; never block the GUI.
     started = time.monotonic()
-    with session.get(RADAR_GIF_URL, timeout=(10, 15), stream=True,
+    with session.get(url, timeout=(10, 15), stream=True,
                      headers={"Cache-Control": "no-cache"}) as response:
         response.raise_for_status()
         content = bytearray()

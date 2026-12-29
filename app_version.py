@@ -1,6 +1,8 @@
 """Single source of release identity for the app, package, and Windows build."""
-APP_VERSION = "26.10.22.16"  # YY.MM.DD.build
+APP_VERSION = "26.11.12.1"  # YY.MM.DD.build
 RELEASE_NOTES = [
+    "Choose national or St. Louis (KLSX) radar in desktop settings and the web manager.",
+    "Keep saved widget areas across reloads and screen sizes, scaling content to fit without stretching.",
     "Fix widget removal so stale settings and layout controls cannot recreate deleted widgets.",
     "Add an animated NOAA Weather Radar widget with automatic refresh, resizing, and cached playback.",
     "Fix page creation, assignments, removal, saved settings, and overnight schedules; keep web page previews consistent.",
