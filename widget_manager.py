@@ -2015,7 +2015,7 @@ class WidgetManager:
                     painter.translate(-source.x(), -source.y())
                     widget.draw(painter, app)
                     painter.restore()
-                if glass and (media or month):
+                if glass and media:
                     painter.setClipRect(target)
                     paint_panel(painter, target, self.config, rim_only=True)
             finally:

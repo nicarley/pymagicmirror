@@ -74,6 +74,21 @@ class CalendarResizeTests(unittest.TestCase):
         with patch.object(self.window,'draw_ical_month_widget',side_effect=record):self.paint_widgets()
         self.assertEqual(transforms,[(1.0,1.0)])
 
+    def test_glass_frame_preserves_text_scale_and_fits_a_six_week_month(self):
+        self.window.config['liquid_glass'] = True
+        data = self.window.widget_manager.widgets[self.name].month_calendar_data
+        data.update(month=8, events={'2026-08-03': ['Weekly check-in'] * 8})
+        frame = QSize(1178, 584)
+        initial = self.window.get_ical_month_layout(self.name, data, frame)
+        self.window.config['widget_settings'][self.name]['font_scale'] = 1.65
+        scaled = self.window.get_ical_month_layout(self.name, data, frame)
+        tall = self.window.get_ical_month_layout(self.name, data, QSize(1178, 760))
+        self.assertAlmostEqual(scaled['body_font'].pointSizeF(), initial['body_font'].pointSizeF() * 1.65)
+        self.assertEqual(scaled['body_font'], tall['body_font'])
+        self.assertEqual(len(scaled['row_heights']), 6)
+        self.assertEqual(scaled['outer_h'], frame.height())
+        self.assertGreaterEqual(min(scaled['row_heights']), scaled['body_metrics'].height() * 2 + 10)
+
     def test_neighbor_and_screen_edge_limit_growth_without_squashing_width(self):
         start=QRect(50,50,400,200)
         obstacle=QRect(50,350,400,100)

@@ -5352,13 +5352,18 @@ class MagicMirrorApp(QMainWindow):
 
     def get_ical_month_layout(self, widget_name, calendar_data=None, target_size=None):
         settings = self.config.get("widget_settings", {}).get(widget_name, {})
-        font_scale = float(settings.get("font_scale", 1.0))
+        widget_scale = float(settings.get("font_scale", 1.0))
         layout_cfg = self.get_widget_layout(widget_name)
-        font_scale *= max(0.5, float(layout_cfg.get("width", 0.18)) / 0.18)
+        font_scale = widget_scale * max(0.5, float(layout_cfg.get("width", 0.18)) / 0.18)
         scale_multiplier = self.config.get("text_scale_multiplier", 1.0)
-        natural_cell_w = max(120, int(self.central_widget.width() * 0.12 * font_scale))
-        if target_size is not None:
+        if target_size is not None and self.config.get("liquid_glass"):
+            # The saved glass frame is already sized. Dividing by the natural
+            # width here would cancel the user's font scale a second time.
+            cell_width = (target_size.width() - 20) / 7
+            font_scale = widget_scale * max(.60, min(1.6, cell_width / 210))
+        elif target_size is not None:
             # Width determines text size; extra height belongs to the day rows.
+            natural_cell_w = max(120, int(self.central_widget.width() * 0.12 * font_scale))
             font_scale *= target_size.width() / max(1, natural_cell_w * 7 + 20)
 
         title_font = QFont(self.config.get("font_family", "Helvetica"))
@@ -5841,7 +5846,10 @@ class MagicMirrorApp(QMainWindow):
             x0, y0 = target_rect.x(), target_rect.y()
         panel_rect = QRect(int(x0), int(y0), int(outer_w), int(outer_h))
 
-        if self.config.get("liquid_glass"):
+        glass = self.config.get("liquid_glass")
+        if glass:
+            if target_rect is not None:
+                panel_rect = target_rect
             paint_panel(painter, panel_rect, self.config, self.glass_backdrop)
         else:
             painter.setPen(Qt.PenStyle.NoPen)
@@ -5852,9 +5860,9 @@ class MagicMirrorApp(QMainWindow):
         c_shadow = self.config.get("text_shadow_color", [0, 0, 0])
         text_color = QColor(c_text[0], c_text[1], c_text[2])
         shadow_color = QColor(c_shadow[0], c_shadow[1], c_shadow[2])
-        grid_color = QColor(255, 255, 255, 45)
+        grid_color = QColor(167, 201, 239, 32) if glass else QColor(255, 255, 255, 45)
         accent_color = QColor(c_text[0], c_text[1], c_text[2], 90)
-        today_fill = QColor(c_text[0], c_text[1], c_text[2], 35)
+        today_fill = QColor(74, 155, 255, 58) if glass else QColor(c_text[0], c_text[1], c_text[2], 35)
         use_sharp_text = self.config.get("sharp_text_mode", False)
 
         painter.setFont(title_font)
@@ -5864,14 +5872,16 @@ class MagicMirrorApp(QMainWindow):
             calendar_title += " · " + widget.freshness_text()
         elif widget and widget.calendar_warning:
             calendar_title += " · " + widget.calendar_warning
-        calendar_title = title_metrics.elidedText(calendar_title, Qt.TextElideMode.ElideRight, int(outer_w) - 24)
+        inset = 26 if glass else 12
+        calendar_title = title_metrics.elidedText(calendar_title, Qt.TextElideMode.ElideRight, panel_rect.width() - 2 * inset)
+        title_pos = QPoint(int(x0) + inset, int(y0) + title_metrics.ascent() + (14 if glass else 10))
         if not use_sharp_text:
             painter.setPen(shadow_color)
-            painter.drawText(QPoint(int(x0) + 12 + 1, int(y0) + title_metrics.ascent() + 10 + 1), calendar_title)
+            painter.drawText(title_pos + QPoint(1, 1), calendar_title)
         painter.setPen(text_color)
-        painter.drawText(QPoint(int(x0) + 12, int(y0) + title_metrics.ascent() + 10), calendar_title)
+        painter.drawText(title_pos, calendar_title)
 
-        grid_x = int(x0) + 10
+        grid_x = int(x0) + (panel_rect.width() - cell_w * 7) // 2
         grid_y = int(y0) + 10 + title_h + dow_h
         dow_y = int(y0) + 10 + title_h
         weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
@@ -5891,10 +5901,17 @@ class MagicMirrorApp(QMainWindow):
         today = datetime.now(pytz.timezone(widget_timezone_name(self.config, widget_name))).date()
         events_by_day = calendar_data.get("events", {})
 
-        painter.setFont(body_font)
+        day_font = QFont(body_font)
+        if glass:
+            day_font.setWeight(QFont.Weight.DemiBold)
+        event_top = body_metrics.height() + 6 if glass else max(22, body_metrics.height() + 8)
+        line_height = body_metrics.height() + 2
+        count_width = cell_w - QFontMetrics(day_font).horizontalAdvance("31") - 18
+        count_color = QColor(*c_text[:3], 180)
         current_row_y = grid_y
         for row_idx, week in enumerate(weeks):
             cell_h = row_heights[row_idx]
+            capacity = max(0, (cell_h - event_top - (2 if glass else 5)) // line_height)
             for col_idx, day_num in enumerate(week):
                 cell_rect = QRect(grid_x + col_idx * cell_w, current_row_y, cell_w, cell_h)
                 if day_num:
@@ -5906,12 +5923,18 @@ class MagicMirrorApp(QMainWindow):
 
                 painter.setPen(grid_color)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawRect(cell_rect)
+                if glass:
+                    painter.drawLine(cell_rect.topLeft(), cell_rect.topRight())
+                    if col_idx:
+                        painter.drawLine(cell_rect.topLeft(), cell_rect.bottomLeft())
+                else:
+                    painter.drawRect(cell_rect)
 
                 if not day_num:
                     continue
 
                 painter.setPen(text_color)
+                painter.setFont(day_font)
                 day_text_rect = cell_rect.adjusted(6, 4, -4, -4)
                 painter.drawText(day_text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, str(day_num))
 
@@ -5920,10 +5943,19 @@ class MagicMirrorApp(QMainWindow):
                 if not day_events:
                     continue
 
-                event_y = cell_rect.y() + max(22, body_metrics.height() + 8)
-                capacity = max(0, (cell_rect.bottom() - 4 - event_y) // (body_metrics.height() + 2))
+                painter.setFont(body_font)
+                event_y = cell_rect.y() + event_top
                 visible_events = day_events[:capacity]
-                if len(day_events) > capacity and capacity:
+                if glass and len(day_events) > capacity:
+                    # Keep the first appointment visible even in a one-line cell.
+                    count = f"+{len(day_events) - capacity}"
+                    more = count + " more"
+                    if body_metrics.horizontalAdvance(more) > count_width:
+                        more = count
+                    if body_metrics.horizontalAdvance(more) <= count_width:
+                        painter.setPen(count_color)
+                        painter.drawText(day_text_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop, more)
+                elif len(day_events) > capacity and capacity:
                     visible_events = day_events[:capacity - 1] + [{"text": f"+{len(day_events) - capacity + 1} more"}]
                 for event_item in visible_events:
                     if isinstance(event_item, dict):
@@ -5943,7 +5975,7 @@ class MagicMirrorApp(QMainWindow):
                     painter.drawText(event_rect.translated(1, 1), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, trimmed)
                     painter.setPen(color if ongoing else text_color)
                     painter.drawText(event_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, trimmed)
-                    event_y += body_metrics.height() + 2
+                    event_y += line_height
             current_row_y += cell_h
 
     def central_widget_mouse_press(self, event):
